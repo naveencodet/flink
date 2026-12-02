@@ -30,6 +30,7 @@ import org.apache.flink.runtime.jobgraph.JobVertex;
 import org.apache.flink.runtime.jobgraph.JobVertexID;
 import org.apache.flink.runtime.jobmanager.scheduler.SlotSharingGroup;
 import org.apache.flink.runtime.minicluster.MiniCluster;
+import org.apache.flink.runtime.minicluster.RpcServiceSharing;
 import org.apache.flink.runtime.testtasks.OnceBlockingNoOpInvokable;
 import org.apache.flink.runtime.testutils.CommonTestUtils;
 import org.apache.flink.runtime.testutils.MiniClusterResource;
@@ -37,8 +38,23 @@ import org.apache.flink.runtime.testutils.MiniClusterResourceConfiguration;
 import org.apache.flink.streaming.util.RestartStrategyUtils;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.TestInfo;
 
+import java.lang.management.GarbageCollectorMXBean;
+import java.lang.management.ManagementFactory;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ExecutionException;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -55,6 +71,476 @@ abstract class RescaleTimelineITCaseBase {
     protected static final JobVertexID JOB_VERTEX_ID = new JobVertexID();
 
     protected MiniClusterResource miniClusterResource;
+
+    // ---- DIAG (local only, do not commit) ----
+    private static final String RESDIAG_FILE = System.getenv("RESDIAG_FILE");
+    private static final org.slf4j.Logger DIAG_LOG =
+            org.slf4j.LoggerFactory.getLogger(RescaleTimelineITCaseBase.class);
+    private static final long JVM_START = ManagementFactory.getRuntimeMXBean().getStartTime();
+    private String diagTest = "?";
+    private volatile long diagClusterStarted;
+    private volatile long diagSlotsRegisteredMs = -1;
+    private volatile int diagFirstRunningParallelism = -1;
+
+    static void resdiag(String msg) {
+        final String line =
+                "RESDIAG t=" + (System.currentTimeMillis() - JVM_START) + " " + msg;
+        System.out.println(line);
+        DIAG_LOG.info(line);
+        if (RESDIAG_FILE != null) {
+            try {
+                Files.write(
+                        Paths.get(RESDIAG_FILE),
+                        (line + "\n").getBytes(StandardCharsets.UTF_8),
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.APPEND);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private static String jvmState() {
+        long gcCount = 0;
+        long gcMs = 0;
+        for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+            gcCount += Math.max(0, gc.getCollectionCount());
+            gcMs += Math.max(0, gc.getCollectionTime());
+        }
+        final Runtime rt = Runtime.getRuntime();
+        final Map<String, Integer> groups = new TreeMap<>();
+        int total = 0;
+        int taskThreads = 0;
+        for (Thread t : Thread.getAllStackTraces().keySet()) {
+            if (!t.isAlive()) {
+                continue;
+            }
+            total++;
+            final String n = t.getName();
+            if (n.contains("Blocking operator")) {
+                taskThreads++;
+            }
+            final String g = n.replaceAll("[0-9a-f]{8,}", "*").replaceAll("\\d+", "#");
+            groups.merge(g, 1, Integer::sum);
+        }
+        final StringBuilder top = new StringBuilder();
+        groups.entrySet().stream()
+                .sorted((a, b) -> b.getValue() - a.getValue())
+                .limit(6)
+                .forEach(e -> top.append(e.getKey()).append('=').append(e.getValue()).append(';'));
+        return "threads="
+                + total
+                + " taskThreads="
+                + taskThreads
+                + " heapUsedMB="
+                + ((rt.totalMemory() - rt.freeMemory()) >> 20)
+                + " gcCount="
+                + gcCount
+                + " gcMs="
+                + gcMs
+                + " load="
+                + ManagementFactory.getOperatingSystemMXBean().getSystemLoadAverage()
+                + " top=["
+                + top
+                + "]";
+    }
+
+    @BeforeEach
+    void resdiagBefore(TestInfo testInfo) {
+        diagTest =
+                getClass().getSimpleName()
+                        + "#"
+                        + testInfo.getTestMethod().map(m -> m.getName()).orElse("?")
+                        + testInfo.getDisplayName().replaceAll("\\s+", "");
+        diagSlotsRegisteredMs = -1;
+        diagFirstRunningParallelism = -1;
+        resdiag("start test=" + diagTest + " " + jvmState());
+    }
+
+    /** DIAG: samples /proc/stat, cgroup cpu.stat and this JVM's CPU time every 25 ms. */
+    static final class CpuSampler {
+        private static final long PERIOD_MS = 25;
+        private final List<long[]> procStats = new ArrayList<>();
+        private final List<long[]> cgroup = new ArrayList<>();
+        private final List<Long> jvmCpuNanos = new ArrayList<>();
+        private final List<Long> wallMillis = new ArrayList<>();
+        private final List<Long> gcMillis = new ArrayList<>();
+        private volatile boolean running = true;
+        private final Thread thread;
+        // critical window: mark() right after job submission until reportAndStop() at RUNNING
+        private int markIndex = -1;
+        private long markPsiUs = -1;
+        private long markCgroupPsiUs = -1;
+        private Map<String, long[]> markThreads = new HashMap<>();
+        private Map<String, long[]> markProcs = new HashMap<>();
+
+        CpuSampler() {
+            sample();
+            thread =
+                    new Thread(
+                            () -> {
+                                while (running) {
+                                    try {
+                                        Thread.sleep(PERIOD_MS);
+                                    } catch (InterruptedException e) {
+                                        return;
+                                    }
+                                    sample();
+                                }
+                            },
+                            "diag-cpu-sampler");
+            thread.setDaemon(true);
+            thread.start();
+        }
+
+        private synchronized void sample() {
+            wallMillis.add(System.currentTimeMillis());
+            jvmCpuNanos.add(
+                    ((com.sun.management.OperatingSystemMXBean)
+                                    ManagementFactory.getOperatingSystemMXBean())
+                            .getProcessCpuTime());
+            long gc = 0;
+            for (GarbageCollectorMXBean b : ManagementFactory.getGarbageCollectorMXBeans()) {
+                gc += Math.max(0, b.getCollectionTime());
+            }
+            gcMillis.add(gc);
+            procStats.add(readProcStat());
+            cgroup.add(readCgroupCpuStat());
+            if (wallMillis.size() > 2000) {
+                running = false;
+            }
+        }
+
+        // per line: [busy, idle, steal] in jiffies, line 0 = all cpus, then cpu0..cpuN
+        private static long[] readProcStat() {
+            try {
+                final List<String> lines = Files.readAllLines(Paths.get("/proc/stat"));
+                final List<Long> out = new ArrayList<>();
+                for (String l : lines) {
+                    if (!l.startsWith("cpu")) {
+                        continue;
+                    }
+                    final String[] f = l.trim().split("\\s+");
+                    final long user = Long.parseLong(f[1]);
+                    final long nice = Long.parseLong(f[2]);
+                    final long system = Long.parseLong(f[3]);
+                    final long idle = Long.parseLong(f[4]);
+                    final long iowait = f.length > 5 ? Long.parseLong(f[5]) : 0;
+                    final long irq = f.length > 6 ? Long.parseLong(f[6]) : 0;
+                    final long softirq = f.length > 7 ? Long.parseLong(f[7]) : 0;
+                    final long steal = f.length > 8 ? Long.parseLong(f[8]) : 0;
+                    out.add(user + nice + system + irq + softirq);
+                    out.add(idle + iowait);
+                    out.add(steal);
+                }
+                final long[] r = new long[out.size()];
+                for (int i = 0; i < r.length; i++) {
+                    r[i] = out.get(i);
+                }
+                return r;
+            } catch (Exception e) {
+                return new long[0];
+            }
+        }
+
+        // [usage_usec, nr_throttled, throttled_usec], cgroup v2 only
+        private static long[] readCgroupCpuStat() {
+            try {
+                long usage = -1;
+                long nrThrottled = -1;
+                long throttled = -1;
+                for (String l : Files.readAllLines(Paths.get("/sys/fs/cgroup/cpu.stat"))) {
+                    final String[] f = l.trim().split("\\s+");
+                    if (f[0].equals("usage_usec")) {
+                        usage = Long.parseLong(f[1]);
+                    } else if (f[0].equals("nr_throttled")) {
+                        nrThrottled = Long.parseLong(f[1]);
+                    } else if (f[0].equals("throttled_usec")) {
+                        throttled = Long.parseLong(f[1]);
+                    }
+                }
+                return new long[] {usage, nrThrottled, throttled};
+            } catch (Exception e) {
+                return new long[] {-1, -1, -1};
+            }
+        }
+
+        synchronized void mark() {
+            if (markIndex >= 0 || !running) {
+                return;
+            }
+            sample();
+            markIndex = wallMillis.size() - 1;
+            markPsiUs = readPsiSomeTotalUs("/proc/pressure/cpu");
+            markCgroupPsiUs = readPsiSomeTotalUs("/sys/fs/cgroup/cpu.pressure");
+            markThreads = readThreadSchedstat(null);
+            markProcs = readProcTicks(null);
+        }
+
+        // PSI "some" total: microseconds in which at least one runnable task waited for a CPU
+        private static long readPsiSomeTotalUs(String path) {
+            try {
+                for (String l : Files.readAllLines(Paths.get(path))) {
+                    if (l.startsWith("some")) {
+                        return Long.parseLong(l.substring(l.indexOf("total=") + 6).trim());
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            return -1;
+        }
+
+        // tid -> [runNs, runqueueWaitNs] of this JVM's threads, from /proc/self/task/*/schedstat
+        private static Map<String, long[]> readThreadSchedstat(Map<String, String> names) {
+            final Map<String, long[]> out = new HashMap<>();
+            try (DirectoryStream<Path> tasks =
+                    Files.newDirectoryStream(Paths.get("/proc/self/task"))) {
+                for (Path t : tasks) {
+                    try {
+                        final String[] f = readString(t.resolve("schedstat")).split("\\s+");
+                        final String tid = t.getFileName().toString();
+                        out.put(tid, new long[] {Long.parseLong(f[0]), Long.parseLong(f[1])});
+                        if (names != null) {
+                            names.put(tid, readString(t.resolve("comm")));
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            return out;
+        }
+
+        // pid -> [utime + stime clock ticks] of every process on the machine
+        private static Map<String, long[]> readProcTicks(Map<String, String> names) {
+            final Map<String, long[]> out = new HashMap<>();
+            try (DirectoryStream<Path> procs =
+                    Files.newDirectoryStream(
+                            Paths.get("/proc"),
+                            p -> p.getFileName().toString().chars().allMatch(Character::isDigit))) {
+                for (Path p : procs) {
+                    try {
+                        final String s = readString(p.resolve("stat"));
+                        final int close = s.lastIndexOf(')');
+                        final String[] f = s.substring(close + 2).split("\\s+");
+                        final String pid = p.getFileName().toString();
+                        out.put(pid, new long[] {Long.parseLong(f[11]) + Long.parseLong(f[12])});
+                        if (names != null) {
+                            names.put(pid, s.substring(s.indexOf('(') + 1, close));
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            return out;
+        }
+
+        private static String readString(Path p) throws java.io.IOException {
+            return new String(Files.readAllBytes(p), StandardCharsets.UTF_8).trim();
+        }
+
+        private static String processLabel(String pid, String comm) {
+            if (pid.equals(String.valueOf(ProcessHandle.current().pid()))) {
+                return "thisTestJvm";
+            }
+            String cmd = "";
+            try {
+                cmd = readString(Paths.get("/proc", pid, "cmdline")).replace('\0', ' ');
+            } catch (Exception ignored) {
+            }
+            if (cmd.contains("surefire")) {
+                return "otherTestJvm";
+            }
+            if (cmd.contains("plexus-classworlds") || cmd.contains("maven")) {
+                return "maven";
+            }
+            return comm.replaceAll("\\s+", "_");
+        }
+
+        private String windowReport(int cores) {
+            if (markIndex < 0) {
+                return " win=none";
+            }
+            final int n = wallMillis.size();
+            final long winMs = Math.max(1, wallMillis.get(n - 1) - wallMillis.get(markIndex));
+            final StringBuilder sb = new StringBuilder(" winMs=").append(winMs);
+            final long[] a = procStats.get(markIndex);
+            final long[] b = procStats.get(n - 1);
+            if (a.length >= 3 && a.length == b.length) {
+                sb.append(" winAllCoresBusyPct=").append(pct(a, b, 0));
+                sb.append(" winStealPct=").append(stealPct(a, b, 0));
+                sb.append(" winPerCoreBusyPct=[");
+                for (int c = 1; c <= cores; c++) {
+                    sb.append(pct(a, b, c)).append(c < cores ? "," : "");
+                }
+                sb.append(']');
+            }
+            final double capacityNanos = winMs * 1_000_000.0 * cores;
+            final long jvm = jvmCpuNanos.get(n - 1) - jvmCpuNanos.get(markIndex);
+            sb.append(" winThisJvmPctOfAllCores=").append(Math.round(100.0 * jvm / capacityNanos));
+            final long psi = readPsiSomeTotalUs("/proc/pressure/cpu");
+            if (psi >= 0 && markPsiUs >= 0) {
+                sb.append(" winCpuPressureSomePct=")
+                        .append(Math.round(100.0 * (psi - markPsiUs) / (winMs * 1000.0)));
+            }
+            final long cgPsi = readPsiSomeTotalUs("/sys/fs/cgroup/cpu.pressure");
+            if (cgPsi >= 0 && markCgroupPsiUs >= 0) {
+                sb.append(" winCgroupCpuPressureSomePct=")
+                        .append(Math.round(100.0 * (cgPsi - markCgroupPsiUs) / (winMs * 1000.0)));
+            }
+
+            final Map<String, String> threadNames = new HashMap<>();
+            final Map<String, long[]> threads = readThreadSchedstat(threadNames);
+            if (!threads.isEmpty()) {
+                long run = 0;
+                long wait = 0;
+                final Map<String, long[]> groups = new HashMap<>();
+                for (Map.Entry<String, long[]> e : threads.entrySet()) {
+                    final long[] before = markThreads.getOrDefault(e.getKey(), new long[2]);
+                    final long dr = e.getValue()[0] - before[0];
+                    final long dw = e.getValue()[1] - before[1];
+                    run += dr;
+                    wait += dw;
+                    final long[] g =
+                            groups.computeIfAbsent(
+                                    threadNames.get(e.getKey()).replaceAll("\\d+", "#"),
+                                    k -> new long[2]);
+                    g[0] += dr;
+                    g[1] += dw;
+                }
+                sb.append(" winJvmThreadsRunMs=").append(run / 1_000_000);
+                sb.append(" winJvmThreadsRunqWaitMs=").append(wait / 1_000_000);
+                sb.append(" winTopWaitThreads(waitMs/runMs)=[");
+                groups.entrySet().stream()
+                        .sorted((x, y) -> Long.compare(y.getValue()[1], x.getValue()[1]))
+                        .limit(5)
+                        .forEach(
+                                e ->
+                                        sb.append(e.getKey().replaceAll("\\s+", "_"))
+                                                .append('=')
+                                                .append(e.getValue()[1] / 1_000_000)
+                                                .append('/')
+                                                .append(e.getValue()[0] / 1_000_000)
+                                                .append(';'));
+                sb.append(']');
+            }
+
+            final Map<String, String> procNames = new HashMap<>();
+            final Map<String, long[]> procs = readProcTicks(procNames);
+            if (!procs.isEmpty()) {
+                final Map<String, Long> byLabel = new HashMap<>();
+                procs.entrySet().stream()
+                        .map(
+                                e ->
+                                        new Object[] {
+                                            e.getKey(),
+                                            e.getValue()[0]
+                                                    - markProcs.getOrDefault(
+                                                                    e.getKey(), new long[1])[0]
+                                        })
+                        .filter(x -> (Long) x[1] > 0)
+                        .sorted((x, y) -> Long.compare((Long) y[1], (Long) x[1]))
+                        .limit(8)
+                        .forEach(
+                                x ->
+                                        byLabel.merge(
+                                                processLabel(
+                                                        (String) x[0],
+                                                        procNames.getOrDefault((String) x[0], "?")),
+                                                (Long) x[1],
+                                                Long::sum));
+                // 100 clock ticks per second on Linux, so one tick is 10 ms of CPU
+                sb.append(" winTopProcsPctOfAllCores=[");
+                byLabel.entrySet().stream()
+                        .sorted((x, y) -> Long.compare(y.getValue(), x.getValue()))
+                        .forEach(
+                                e ->
+                                        sb.append(e.getKey())
+                                                .append('=')
+                                                .append(
+                                                        Math.round(
+                                                                100.0 * e.getValue() * 10
+                                                                        / (winMs * cores)))
+                                                .append(';'));
+                sb.append(']');
+            }
+            return sb.toString();
+        }
+
+        synchronized String reportAndStop() {
+            sample();
+            running = false;
+            final int n = wallMillis.size();
+            final long[] a = procStats.get(0);
+            final long[] b = procStats.get(n - 1);
+            final long wall = wallMillis.get(n - 1) - wallMillis.get(0);
+            final StringBuilder sb = new StringBuilder();
+            sb.append("intervalMs=").append(wall);
+            sb.append(" availableProcessors=").append(Runtime.getRuntime().availableProcessors());
+            if (a.length >= 3 && a.length == b.length) {
+                final int cores = a.length / 3 - 1;
+                sb.append(" procStatCores=").append(cores);
+                sb.append(" allCoresBusyPct=").append(pct(a, b, 0));
+                sb.append(" stealPct=").append(stealPct(a, b, 0));
+                sb.append(" perCoreBusyPct=[");
+                for (int c = 1; c <= cores; c++) {
+                    sb.append(pct(a, b, c)).append(c < cores ? "," : "");
+                }
+                sb.append(']');
+                final double capacityNanos = wall * 1_000_000.0 * cores;
+                final long jvm = jvmCpuNanos.get(n - 1) - jvmCpuNanos.get(0);
+                sb.append(" thisJvmPctOfAllCores=")
+                        .append(Math.round(100.0 * jvm / Math.max(1, capacityNanos)));
+            }
+            final long[] ca = cgroup.get(0);
+            final long[] cb = cgroup.get(n - 1);
+            if (ca[0] >= 0 && cb[0] >= 0) {
+                sb.append(" cgroupCpuMs=").append((cb[0] - ca[0]) / 1000);
+                sb.append(" cgroupThrottledMs=").append((cb[2] - ca[2]) / 1000);
+                sb.append(" cgroupThrottledPeriods=").append(cb[1] - ca[1]);
+            }
+            sb.append(" gcMs=").append(gcMillis.get(n - 1) - gcMillis.get(0));
+            sb.append(
+                    windowReport(
+                            a.length >= 3 ? a.length / 3 - 1 : Runtime.getRuntime().availableProcessors()));
+            sb.append(" timelineBusyPct/jvmPct=[");
+            for (int i = 1; i < n; i++) {
+                final long[] x = procStats.get(i - 1);
+                final long[] y = procStats.get(i);
+                if (x.length < 3 || x.length != y.length) {
+                    continue;
+                }
+                final int cores = x.length / 3 - 1;
+                final long dw = Math.max(1, wallMillis.get(i) - wallMillis.get(i - 1));
+                final long dj = jvmCpuNanos.get(i) - jvmCpuNanos.get(i - 1);
+                sb.append(pct(x, y, 0))
+                        .append('/')
+                        .append(Math.round(100.0 * dj / (dw * 1_000_000.0 * cores)))
+                        .append(i < n - 1 ? " " : "");
+            }
+            sb.append(']');
+            return sb.toString();
+        }
+
+        private static long pct(long[] a, long[] b, int line) {
+            final long busy = b[3 * line] - a[3 * line];
+            final long idle = b[3 * line + 1] - a[3 * line + 1];
+            final long steal = b[3 * line + 2] - a[3 * line + 2];
+            final long total = busy + idle + steal;
+            return total <= 0 ? -1 : Math.round(100.0 * busy / total);
+        }
+
+        private static long stealPct(long[] a, long[] b, int line) {
+            final long busy = b[3 * line] - a[3 * line];
+            final long idle = b[3 * line + 1] - a[3 * line + 1];
+            final long steal = b[3 * line + 2] - a[3 * line + 2];
+            final long total = busy + idle + steal;
+            return total <= 0 ? -1 : Math.round(100.0 * steal / total);
+        }
+    }
+
+    private volatile CpuSampler diagCpuSampler;
+    // ---- end DIAG ----
 
     protected static Configuration createConfiguration() {
         final Configuration configuration = new Configuration();
@@ -84,14 +570,68 @@ abstract class RescaleTimelineITCaseBase {
                                 .setConfiguration(configuration)
                                 .setNumberSlotsPerTaskManager(NUMBER_SLOTS_PER_TASK_MANAGER)
                                 .setNumberTaskManagers(NUMBER_TASK_MANAGERS)
+                                .setRpcServiceSharing(
+                                        System.getenv("DIAG_RPC_DEDICATED") != null
+                                                ? RpcServiceSharing.DEDICATED
+                                                : RpcServiceSharing.SHARED)
                                 .build());
+        final long t0 = System.currentTimeMillis();
         miniClusterResource.before();
+        diagClusterStarted = System.currentTimeMillis();
+        final MiniCluster diagCluster = miniClusterResource.getMiniCluster();
+        final Thread poller =
+                new Thread(
+                        () -> {
+                            try {
+                                while (diagCluster.isRunning()) {
+                                    if (diagCluster.getResourceOverview().get().getNumberRegisteredSlots()
+                                            == NUMBER_TASK_MANAGERS * NUMBER_SLOTS_PER_TASK_MANAGER) {
+                                        diagSlotsRegisteredMs =
+                                                System.currentTimeMillis() - diagClusterStarted;
+                                        return;
+                                    }
+                                    Thread.sleep(5);
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        });
+        poller.setDaemon(true);
+        poller.start();
+        diagCpuSampler = new CpuSampler();
+        resdiag(
+                "clusterStarted test="
+                        + diagTest
+                        + " beforeMs="
+                        + (diagClusterStarted - t0)
+                        + " rpcDedicated="
+                        + (System.getenv("DIAG_RPC_DEDICATED") != null));
     }
 
     @AfterEach
     void tearDown() {
         if (miniClusterResource != null) {
+            final MiniCluster diagCluster = miniClusterResource.getMiniCluster();
+            final long t0 = System.currentTimeMillis();
             miniClusterResource.after();
+            final long afterMs = System.currentTimeMillis() - t0;
+            boolean terminated = false;
+            try {
+                terminated = diagCluster != null && diagCluster.closeAsync().isDone();
+            } catch (Exception ignored) {
+            }
+            resdiag(
+                    "end test="
+                            + diagTest
+                            + " afterMs="
+                            + afterMs
+                            + " terminated="
+                            + terminated
+                            + " slotsRegisteredMs="
+                            + diagSlotsRegisteredMs
+                            + " firstRunningParallelism="
+                            + diagFirstRunningParallelism
+                            + " "
+                            + jvmState());
         }
     }
 
@@ -109,6 +649,10 @@ abstract class RescaleTimelineITCaseBase {
 
     protected void waitForVertexParallelismReachedAndJobRunning(
             JobGraph jobGraph, JobVertexID jobVertexId, int targetParallelism) throws Exception {
+        final CpuSampler diagSampler = diagCpuSampler;
+        if (diagSampler != null) {
+            diagSampler.mark();
+        }
         CommonTestUtils.waitUntilCondition(
                 () -> {
                     final ArchivedExecutionGraph archivedExecutionGraph =
@@ -125,9 +669,42 @@ abstract class RescaleTimelineITCaseBase {
                     return executionJobVertex.getParallelism() == targetParallelism;
                 });
         CommonTestUtils.waitUntilCondition(
-                () ->
-                        miniClusterResource.getMiniCluster().getJobStatus(jobGraph.getJobID()).get()
-                                == JobStatus.RUNNING);
+                () -> {
+                    final boolean running =
+                            miniClusterResource.getMiniCluster().getJobStatus(jobGraph.getJobID()).get()
+                                    == JobStatus.RUNNING;
+                    if (running && diagFirstRunningParallelism < 0) {
+                        final AccessExecutionJobVertex v =
+                                miniClusterResource
+                                        .getMiniCluster()
+                                        .getArchivedExecutionGraph(jobGraph.getJobID())
+                                        .get()
+                                        .getAllVertices()
+                                        .get(jobVertexId);
+                        diagFirstRunningParallelism = v == null ? -2 : v.getParallelism();
+                        final CpuSampler sampler = diagCpuSampler;
+                        if (sampler != null) {
+                            diagCpuSampler = null;
+                            resdiag(
+                                    "cpu test="
+                                            + diagTest
+                                            + " firstParallelism="
+                                            + diagFirstRunningParallelism
+                                            + " "
+                                            + sampler.reportAndStop());
+                        }
+                        resdiag(
+                                "firstRunning test="
+                                        + diagTest
+                                        + " parallelism="
+                                        + diagFirstRunningParallelism
+                                        + " sinceClusterStartMs="
+                                        + (System.currentTimeMillis() - diagClusterStarted)
+                                        + " slotsRegisteredMs="
+                                        + diagSlotsRegisteredMs);
+                    }
+                    return running;
+                });
     }
 
     protected void updateJobResourceRequirements(
