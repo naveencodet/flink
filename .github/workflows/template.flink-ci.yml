@@ -398,11 +398,9 @@ jobs:
 
       # netty-tcnative requires OpenSSL v1.0.0
       - name: "Install OpenSSL"
-        # DEBUG ONLY (FLINK-41696): security.ubuntu.com returns 403 since 2026-12-01
-        if: false
         run: |
           sudo apt-get install -y bc libapr1
-          wget -r --no-parent -nd --accept=libssl1.0.0_*ubuntu5.*_amd64.deb http://security.ubuntu.com/ubuntu/pool/main/o/openssl1.0/
+          wget http://security.ubuntu.com/ubuntu/pool/main/o/openssl1.0/libssl1.0.0_1.0.2n-1ubuntu5.13_amd64.deb
           sudo apt install ./libssl1.0.0_*.deb
 
       - name: "Download build artifacts from compile job"
