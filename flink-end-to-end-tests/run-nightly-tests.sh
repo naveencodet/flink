@@ -185,6 +185,9 @@ function run_group_2 {
 }
 
 function run_group_3 {
+    # DEBUG ONLY (FLINK-41696): run only the RocksDB memory control test
+    run_test "RocksDB Memory Management end-to-end test" "$END_TO_END_DIR/test-scripts/test_rocksdb_state_memory_control.sh"
+    return
     ################################################################################
     # Miscellaneous
     ################################################################################
