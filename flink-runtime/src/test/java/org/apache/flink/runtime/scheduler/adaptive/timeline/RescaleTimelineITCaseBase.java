@@ -31,6 +31,8 @@ import org.apache.flink.runtime.jobgraph.JobVertexID;
 import org.apache.flink.runtime.jobmanager.scheduler.SlotSharingGroup;
 import org.apache.flink.runtime.minicluster.MiniCluster;
 import org.apache.flink.runtime.minicluster.RpcServiceSharing;
+import org.apache.flink.runtime.rest.messages.job.rescales.SchedulerStateSpan;
+import org.apache.flink.runtime.scheduler.ExecutionGraphInfo;
 import org.apache.flink.runtime.testtasks.OnceBlockingNoOpInvokable;
 import org.apache.flink.runtime.testutils.CommonTestUtils;
 import org.apache.flink.runtime.testutils.MiniClusterResource;
@@ -51,11 +53,13 @@ import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -81,6 +85,64 @@ abstract class RescaleTimelineITCaseBase {
     private volatile long diagClusterStarted;
     private volatile long diagSlotsRegisteredMs = -1;
     private volatile int diagFirstRunningParallelism = -1;
+    // DIAG_CPU=0 runs without the CPU sampler and slot poller, so nothing delays the test thread
+    private static final boolean DIAG_CPU = !"0".equals(System.getenv("DIAG_CPU"));
+    private final List<String> diagEvents = new ArrayList<>();
+    private volatile JobGraph diagJob;
+
+    protected void diagEvent(String name) {
+        final long now = System.currentTimeMillis();
+        synchronized (diagEvents) {
+            diagEvents.add(name + "@" + now);
+        }
+    }
+
+    private String diagTimeline(MiniCluster cluster) {
+        final StringBuilder sb =
+                new StringBuilder("timeline test=")
+                        .append(diagTest)
+                        .append(" mode=")
+                        .append(DIAG_CPU ? "cpu" : "light")
+                        .append(" events=[");
+        synchronized (diagEvents) {
+            sb.append(String.join(";", diagEvents));
+        }
+        sb.append("] rescales=[");
+        final JobGraph job = diagJob;
+        if (job == null || cluster == null) {
+            return sb.append(']').toString();
+        }
+        try {
+            final ExecutionGraphInfo info =
+                    cluster.getExecutionGraphInfo(job.getJobID()).get(5, TimeUnit.SECONDS);
+            if (info.getRescalesStatsSnapshot() != null) {
+                final List<Rescale> history =
+                        new ArrayList<>(info.getRescalesStatsSnapshot().getRescaleHistory());
+                Collections.reverse(history);
+                for (Rescale r : history) {
+                    sb.append(r.getTriggerCause())
+                            .append('/')
+                            .append(r.getTerminatedReason())
+                            .append('/')
+                            .append(r.getStartTimestamp())
+                            .append('/')
+                            .append(r.getEndTimestamp())
+                            .append('/');
+                    if (r.getSchedulerStates() != null) {
+                        for (SchedulerStateSpan s : r.getSchedulerStates()) {
+                            sb.append(s.getState()).append('@').append(s.getEnterTimestamp());
+                            sb.append('>');
+                        }
+                    }
+                    sb.append(';');
+                }
+            }
+            sb.append("] jobStatus=").append(info.getArchivedExecutionGraph().getState());
+        } catch (Exception e) {
+            sb.append("] historyError=").append(e.getClass().getSimpleName());
+        }
+        return sb.toString();
+    }
 
     static void resdiag(String msg) {
         final String line =
@@ -153,7 +215,17 @@ abstract class RescaleTimelineITCaseBase {
                         + testInfo.getDisplayName().replaceAll("\\s+", "");
         diagSlotsRegisteredMs = -1;
         diagFirstRunningParallelism = -1;
-        resdiag("start test=" + diagTest + " " + jvmState());
+        synchronized (diagEvents) {
+            diagEvents.clear();
+        }
+        diagJob = null;
+        resdiag(
+                "start test="
+                        + diagTest
+                        + " mode="
+                        + (DIAG_CPU ? "cpu" : "light")
+                        + " "
+                        + jvmState());
     }
 
     /** DIAG: samples /proc/stat, cgroup cpu.stat and this JVM's CPU time every 25 ms. */
@@ -403,7 +475,9 @@ abstract class RescaleTimelineITCaseBase {
                     wait += dw;
                     final long[] g =
                             groups.computeIfAbsent(
-                                    threadNames.get(e.getKey()).replaceAll("\\d+", "#"),
+                                    threadNames
+                                            .getOrDefault(e.getKey(), "exited")
+                                            .replaceAll("\\d+", "#"),
                                     k -> new long[2]);
                     g[0] += dr;
                     g[1] += dw;
@@ -596,8 +670,10 @@ abstract class RescaleTimelineITCaseBase {
                             }
                         });
         poller.setDaemon(true);
-        poller.start();
-        diagCpuSampler = new CpuSampler();
+        if (DIAG_CPU) {
+            poller.start();
+            diagCpuSampler = new CpuSampler();
+        }
         resdiag(
                 "clusterStarted test="
                         + diagTest
@@ -611,6 +687,7 @@ abstract class RescaleTimelineITCaseBase {
     void tearDown() {
         if (miniClusterResource != null) {
             final MiniCluster diagCluster = miniClusterResource.getMiniCluster();
+            resdiag(diagTimeline(diagCluster));
             final long t0 = System.currentTimeMillis();
             miniClusterResource.after();
             final long afterMs = System.currentTimeMillis() - t0;
@@ -649,12 +726,18 @@ abstract class RescaleTimelineITCaseBase {
 
     protected void waitForVertexParallelismReachedAndJobRunning(
             JobGraph jobGraph, JobVertexID jobVertexId, int targetParallelism) throws Exception {
+        diagEvent("wait" + targetParallelism);
+        if (diagJob == null) {
+            diagJob = jobGraph;
+        }
         final CpuSampler diagSampler = diagCpuSampler;
         if (diagSampler != null) {
             diagSampler.mark();
         }
+        final int[] diagPolls = new int[2];
         CommonTestUtils.waitUntilCondition(
                 () -> {
+                    diagPolls[0]++;
                     final ArchivedExecutionGraph archivedExecutionGraph =
                             miniClusterResource
                                     .getMiniCluster()
@@ -666,14 +749,23 @@ abstract class RescaleTimelineITCaseBase {
                         // parallelism was not yet determined
                         return false;
                     }
-                    return executionJobVertex.getParallelism() == targetParallelism;
+                    final boolean reached =
+                            executionJobVertex.getParallelism() == targetParallelism;
+                    if (reached) {
+                        diagEvent("parallelismOk(polls=" + diagPolls[0] + ")");
+                    }
+                    return reached;
                 });
         CommonTestUtils.waitUntilCondition(
                 () -> {
+                    diagPolls[1]++;
                     final boolean running =
                             miniClusterResource.getMiniCluster().getJobStatus(jobGraph.getJobID()).get()
                                     == JobStatus.RUNNING;
-                    if (running && diagFirstRunningParallelism < 0) {
+                    if (running) {
+                        diagEvent("running(polls=" + diagPolls[1] + ")");
+                    }
+                    if (DIAG_CPU && running && diagFirstRunningParallelism < 0) {
                         final AccessExecutionJobVertex v =
                                 miniClusterResource
                                         .getMiniCluster()
@@ -702,6 +794,7 @@ abstract class RescaleTimelineITCaseBase {
                                         + (System.currentTimeMillis() - diagClusterStarted)
                                         + " slotsRegisteredMs="
                                         + diagSlotsRegisteredMs);
+                        diagEvent("runningReported");
                     }
                     return running;
                 });
@@ -710,6 +803,7 @@ abstract class RescaleTimelineITCaseBase {
     protected void updateJobResourceRequirements(
             MiniCluster miniCluster, JobGraph jobGraph, int lowerBound, int upperBound)
             throws ExecutionException, InterruptedException {
+        diagEvent("update" + lowerBound + "-" + upperBound);
         miniCluster
                 .updateJobResourceRequirements(
                         jobGraph.getJobID(),
@@ -720,6 +814,7 @@ abstract class RescaleTimelineITCaseBase {
                                         upperBound)
                                 .build())
                 .get();
+        diagEvent("updateAck");
     }
 
     protected static void assertTerminalRelatedFields(
