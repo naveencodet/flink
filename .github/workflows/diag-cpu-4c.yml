@@ -1,0 +1,181 @@
+# Throwaway diagnostic workflow for FLINK-40789 (fork only, do not upstream).
+# Every RescaleTimeline* test logs a "RESDIAG ... cpu test=" line with the CPU usage of all cores,
+# CPU pressure (PSI), run-queue wait of this JVM's threads and the top CPU consumers, measured from
+# job submission until the job is first RUNNING. firstParallelism=2 marks an early initial schedule.
+#  - repeat: both rescale ITCase classes looped on a plain 4 vCPU runner, 2 surefire JVMs like CI
+#  - core:   the real CI "core" stage, so the other JVM runs whatever CI pairs it with
+name: "Diag CPU 4c"
+on:
+  push:
+    branches: [diag-cpu-4c]
+permissions: read-all
+env:
+  FLINK_ARTIFACT_DIR: /root/artifact-directory
+  FLINK_ARTIFACT_FILENAME: flink_artifacts.tar.gz
+  MOUNTED_WORKING_DIR: /__w/flink/flink
+  CONTAINER_LOCAL_WORKING_DIR: /root/flink
+  MAVEN_REPO_FOLDER: /root/.m2/repository
+  MAVEN_ARGS: -Dmaven.repo.local=/root/.m2/repository
+  ENVIRONMENT: 'PROFILE="-Dinclude_hadoop_aws -Djdk17 -Pjava17-target"'
+jobs:
+  repeat:
+    name: "repeat ${{ matrix.shard }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: maven
+      - name: Instance details
+        run: |
+          mkdir -p diag
+          { echo "== nproc"; nproc; echo "== lscpu"; lscpu; echo "== free -m"; free -m; echo "== uname"; uname -a;
+            echo "== /proc/pressure/cpu"; cat /proc/pressure/cpu || true; echo "== cgroup"; cat /proc/self/cgroup;
+            echo "== azure vmSize"; curl -s --max-time 3 -H Metadata:true "http://169.254.169.254/metadata/instance/compute/vmSize?api-version=2021-02-01&format=text" || echo unavailable; echo; } | tee diag/instance.txt
+      - name: Build flink-runtime
+        run: ./mvnw -B install -DskipTests -Dfast -Pskip-webui-build -Djdk17 -Pjava17-target -pl flink-runtime -am -T1C
+      - name: Run both rescale ITCases 25 times
+        run: |
+          set +e
+          : > diag/results.txt
+          for i in $(seq 1 25); do
+            rm -rf flink-runtime/target/surefire-reports
+            s=$(date +%s)
+            RESDIAG_FILE="$PWD/diag/resdiag-iter-$i.txt" ./mvnw -B -pl flink-runtime -Djdk17 -Pjava17-target test \
+              -Dtest='RescaleTimelineITCase,RescaleTimelineHistoryEnabledITCase' -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false \
+              -Dflink.forkCountUnitTest=2 -Dflink.XmxUnitTest=1536m -Dflink.reuseForks=false -Dpekko.rpc.force-invocation-serialization \
+              -Dcheckstyle.skip -Drat.skip -Dspotless.check.skip=true > diag/iter-$i.log 2>&1
+            rc=$?
+            echo "iter $i rc=$rc secs=$(( $(date +%s) - s ))" | tee -a diag/results.txt
+            mkdir -p diag/reports-$i
+            cp flink-runtime/target/surefire-reports/*.txt diag/reports-$i/ 2>/dev/null
+            grep -h "Tests run:" diag/reports-$i/*.txt | tee -a diag/results.txt
+          done
+          echo "early initial schedules (firstParallelism=2):"
+          grep -h 'cpu test=.* firstParallelism=2 ' diag/resdiag-iter-*.txt | sed 's/ timelineBusyPct.*//'
+          exit 0
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### repeat ${{ matrix.shard }}"; echo '```'; cat diag/results.txt; echo '```';
+            echo "early initial schedules:"; echo '```'; grep -h 'cpu test=.* firstParallelism=2 ' diag/resdiag-iter-*.txt | sed 's/ timelineBusyPct.*//'; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diag-cpu-repeat-${{ matrix.shard }}
+          path: diag/
+
+  compile:
+    runs-on: ubuntu-24.04
+    container:
+      image: apache/flink-ci-docker:java_8_11_17_21_25_maven_386_3916_noble
+      options: --init --privileged
+    env:
+      GHA_JOB_TIMEOUT: 240
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: job-init
+        uses: "./.github/actions/job_init"
+        with:
+          jdk_version: 17
+          maven_repo_folder: ${{ env.MAVEN_REPO_FOLDER }}
+          source_directory: ${{ env.MOUNTED_WORKING_DIR }}
+          target_directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+      - name: "Compile Flink"
+        uses: "./.github/actions/run_mvn"
+        timeout-minutes: 240
+        with:
+          working_directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+          maven-parameters: "-T 1C test-compile -Dflink.markBundledAsOptional=false -Dfast"
+          env: ${{ env.ENVIRONMENT }}
+      - name: "Collect build artifacts"
+        working-directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+        run: ./tools/ci/create_build_artifact.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: build-artifacts-diag-cpu-${{ github.run_number }}
+          path: ${{ env.FLINK_ARTIFACT_DIR }}/${{ env.FLINK_ARTIFACT_FILENAME }}
+          if-no-files-found: error
+          retention-days: 1
+
+  core:
+    name: "core run ${{ matrix.run }}"
+    needs: compile
+    runs-on: ubuntu-24.04
+    container:
+      image: apache/flink-ci-docker:java_8_11_17_21_25_maven_386_3916_noble
+      options: --init --privileged
+      volumes:
+        - /mnt:/root
+    env:
+      GHA_JOB_TIMEOUT: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github
+            .mvn
+            .scalafmt.conf
+            tools
+      - id: job-init
+        uses: "./.github/actions/job_init"
+        with:
+          jdk_version: 17
+          maven_repo_folder: ${{ env.MAVEN_REPO_FOLDER }}
+          source_directory: ${{ env.MOUNTED_WORKING_DIR }}
+          target_directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: build-artifacts-diag-cpu-${{ github.run_number }}
+          path: ${{ env.FLINK_ARTIFACT_DIR }}
+      - name: "Unpack build artifact"
+        working-directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+        run: ./tools/ci/unpack_build_artifact.sh
+      - name: "Create non-root user"
+        run: |
+          useradd -m -u 1001 flink
+          echo "flink ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
+          mkdir -p ${{ env.CONTAINER_LOCAL_WORKING_DIR }} ${{ env.MAVEN_REPO_FOLDER }}
+          chown -R flink:flink ${{ env.CONTAINER_LOCAL_WORKING_DIR }} ${{ env.MAVEN_REPO_FOLDER }}
+      - name: "Instance details"
+        run: |
+          mkdir -p /root/diag
+          { echo "== nproc"; nproc; echo "== lscpu"; lscpu; echo "== free -m"; free -m; echo "== uname"; uname -a;
+            echo "== /proc/pressure/cpu"; cat /proc/pressure/cpu || true; } | tee /root/diag/instance.txt
+      - name: "Test - core"
+        id: test-run
+        continue-on-error: true
+        working-directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+        timeout-minutes: 240
+        run: |
+          touch /root/diag/resdiag.txt && chown flink:flink /root/diag/resdiag.txt
+          runuser -u flink -- bash -c 'export RESDIAG_FILE=/root/diag/resdiag.txt; ${{ env.ENVIRONMENT }} PROFILE="$PROFILE -Pgithub-actions" ./tools/ci/uploading_watchdog.sh ./tools/ci/test_controller.sh core'
+      - name: "Collect results"
+        if: always()
+        working-directory: ${{ env.CONTAINER_LOCAL_WORKING_DIR }}
+        run: |
+          echo "core exit: ${{ steps.test-run.outcome }}" > /root/diag/outcome.txt
+          mkdir -p /root/diag/reports
+          cp flink-runtime/target/surefire-reports/*RescaleTimeline* /root/diag/reports/ 2>/dev/null || true
+          { echo "### core run ${{ matrix.run }}: ${{ steps.test-run.outcome }}"; echo '```'; grep -h 'cpu test=' /root/diag/resdiag.txt | sed 's/ timelineBusyPct.*//'; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diag-cpu-core-${{ matrix.run }}
+          path: /root/diag/
