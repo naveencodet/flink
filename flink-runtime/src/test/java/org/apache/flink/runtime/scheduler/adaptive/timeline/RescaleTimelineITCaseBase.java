@@ -18,9 +18,11 @@
 
 package org.apache.flink.runtime.scheduler.adaptive.timeline;
 
+import org.apache.flink.api.common.JobID;
 import org.apache.flink.api.common.JobStatus;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.JobManagerOptions;
+import org.apache.flink.runtime.execution.ExecutionState;
 import org.apache.flink.runtime.executiongraph.AccessExecutionJobVertex;
 import org.apache.flink.runtime.executiongraph.ArchivedExecutionGraph;
 import org.apache.flink.runtime.jobgraph.JobGraph;
@@ -30,6 +32,8 @@ import org.apache.flink.runtime.jobgraph.JobVertex;
 import org.apache.flink.runtime.jobgraph.JobVertexID;
 import org.apache.flink.runtime.jobmanager.scheduler.SlotSharingGroup;
 import org.apache.flink.runtime.minicluster.MiniCluster;
+import org.apache.flink.runtime.resourcemanager.ResourceOverview;
+import org.apache.flink.runtime.rest.messages.job.rescales.JobRescaleDetails.VertexParallelismRescaleInfo;
 import org.apache.flink.runtime.scheduler.ExecutionGraphInfo;
 import org.apache.flink.runtime.testtasks.OnceBlockingNoOpInvokable;
 import org.apache.flink.runtime.testutils.CommonTestUtils;
@@ -42,9 +46,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -62,11 +69,13 @@ abstract class RescaleTimelineITCaseBase {
 
     protected static final Duration EXECUTING_COOLDOWN = Duration.ofMillis(100);
 
-    private static final int MAX_COOLDOWN_RACE_ATTEMPTS = 3;
+    private static final int MAX_RACE_ATTEMPTS = 3;
 
     private static final Logger LOG = LoggerFactory.getLogger(RescaleTimelineITCaseBase.class);
 
     protected MiniClusterResource miniClusterResource;
+
+    private final Set<JobID> jobsWithCheckedInitialSchedule = new HashSet<>();
 
     /** A test scenario that is run on the current cluster, see {@link #runRetryingCooldownRace}. */
     @FunctionalInterface
@@ -125,27 +134,99 @@ abstract class RescaleTimelineITCaseBase {
         return jobGraph;
     }
 
+    /**
+     * Waits until the job and all its subtasks are RUNNING with the target parallelism.
+     *
+     * <p>On the first wait for a job, it also checks that the initial schedule got all the slots.
+     * The scheduler starts the job with the slots it has once the submission stabilization window
+     * after the first TaskManager's offer has passed, so a second TaskManager that offers later
+     * adds a {@link TriggerCause#NEW_RESOURCE_AVAILABLE} rescale the test does not expect. In that
+     * case the job is resubmitted as a new job on the same cluster.
+     */
     protected void waitForVertexParallelismReachedAndJobRunning(
+            JobGraph jobGraph, JobVertexID jobVertexId, int targetParallelism) throws Exception {
+        final boolean initialSchedule = jobsWithCheckedInitialSchedule.add(jobGraph.getJobID());
+        for (int attempt = 1; ; attempt++) {
+            waitUntilRunningWithParallelism(jobGraph, jobVertexId, targetParallelism);
+            if (!initialSchedule) {
+                return;
+            }
+            final Optional<Rescale> earlyInitialSchedule =
+                    findEarlyInitialSchedule(jobGraph, jobVertexId, targetParallelism);
+            if (!earlyInitialSchedule.isPresent() || attempt == MAX_RACE_ATTEMPTS) {
+                return;
+            }
+            LOG.warn(
+                    "RETRY: attempt {} of {}: the initial schedule started before all slots were"
+                            + " offered, resubmitting the job as a new job: {}",
+                    attempt,
+                    MAX_RACE_ATTEMPTS,
+                    earlyInitialSchedule.get());
+            resubmitAsNewJob(jobGraph);
+            jobsWithCheckedInitialSchedule.add(jobGraph.getJobID());
+        }
+    }
+
+    private void waitUntilRunningWithParallelism(
             JobGraph jobGraph, JobVertexID jobVertexId, int targetParallelism) throws Exception {
         CommonTestUtils.waitUntilCondition(
                 () -> {
+                    // All checks on one snapshot: until the scheduler has created the execution
+                    // graph it reports the JobGraph's parallelism, not the one the job runs with.
                     final ArchivedExecutionGraph archivedExecutionGraph =
                             miniClusterResource
                                     .getMiniCluster()
                                     .getArchivedExecutionGraph(jobGraph.getJobID())
                                     .get();
+                    assertThat(archivedExecutionGraph.getState().isGloballyTerminalState())
+                            .as("job %s ended while waiting for it to run", jobGraph.getJobID())
+                            .isFalse();
                     final AccessExecutionJobVertex executionJobVertex =
                             archivedExecutionGraph.getAllVertices().get(jobVertexId);
-                    if (executionJobVertex == null) {
-                        // parallelism was not yet determined
-                        return false;
-                    }
-                    return executionJobVertex.getParallelism() == targetParallelism;
+                    return archivedExecutionGraph.getState() == JobStatus.RUNNING
+                            && executionJobVertex != null
+                            && executionJobVertex.getParallelism() == targetParallelism
+                            && Arrays.stream(executionJobVertex.getTaskVertices())
+                                    .allMatch(
+                                            subtask ->
+                                                    subtask.getExecutionState()
+                                                            == ExecutionState.RUNNING);
                 });
+    }
+
+    private Optional<Rescale> findEarlyInitialSchedule(
+            JobGraph jobGraph, JobVertexID jobVertexId, int targetParallelism) throws Exception {
+        return rescaleHistoryOf(
+                        miniClusterResource
+                                .getMiniCluster()
+                                .getExecutionGraphInfo(jobGraph.getJobID())
+                                .get())
+                .stream()
+                .filter(rescale -> rescale.getTriggerCause() == TriggerCause.INITIAL_SCHEDULE)
+                .filter(
+                        rescale -> {
+                            final VertexParallelismRescaleInfo vertex =
+                                    rescale.getVertices().get(jobVertexId);
+                            return vertex != null
+                                    && vertex.getPostRescaleParallelism() != null
+                                    && vertex.getPostRescaleParallelism() < targetParallelism;
+                        })
+                .findFirst();
+    }
+
+    private void resubmitAsNewJob(JobGraph jobGraph) throws Exception {
+        final MiniCluster miniCluster = miniClusterResource.getMiniCluster();
+        miniCluster.cancelJob(jobGraph.getJobID()).get();
         CommonTestUtils.waitUntilCondition(
-                () ->
-                        miniClusterResource.getMiniCluster().getJobStatus(jobGraph.getJobID()).get()
-                                == JobStatus.RUNNING);
+                () -> miniCluster.getJobStatus(jobGraph.getJobID()).get() == JobStatus.CANCELED);
+        CommonTestUtils.waitUntilCondition(
+                () -> {
+                    final ResourceOverview overview = miniCluster.getResourceOverview().get();
+                    return overview.getNumberFreeSlots() == overview.getNumberRegisteredSlots();
+                });
+        OnceBlockingNoOpInvokable.reset();
+        jobGraph.setJobID(new JobID());
+        miniCluster.submitJob(jobGraph).get();
     }
 
     protected void updateJobResourceRequirements(
@@ -199,15 +280,15 @@ abstract class RescaleTimelineITCaseBase {
                     rescaleHistoryOf(executionGraphInfo).stream()
                             .filter(RescaleTimelineITCaseBase::isUpdateRescaleClosedByCooldown)
                             .findFirst();
-            if (!closedByCooldown.isPresent() || attempt == MAX_COOLDOWN_RACE_ATTEMPTS) {
+            if (!closedByCooldown.isPresent() || attempt == MAX_RACE_ATTEMPTS) {
                 return executionGraphInfo;
             }
             LOG.warn(
-                    "Attempt {} of {}: the executing cooldown closed the requirements update"
+                    "RETRY: attempt {} of {}: the executing cooldown closed the requirements update"
                             + " rescale before the test's next action reached the JobMaster,"
                             + " re-running the scenario on a fresh cluster: {}",
                     attempt,
-                    MAX_COOLDOWN_RACE_ATTEMPTS,
+                    MAX_RACE_ATTEMPTS,
                     closedByCooldown.get());
             miniClusterResource.after();
             OnceBlockingNoOpInvokable.reset();
