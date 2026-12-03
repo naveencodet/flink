@@ -1,8 +1,9 @@
 # Throwaway diagnostic workflow for FLINK-40789 (fork only, do not upstream).
 # Loops both rescale ITCase classes on plain 4 vCPU runners with 2 surefire JVMs, like CI.
 # GitHub does not let a job pick its CPU, so every job checks its CPU first and only runs the
-# tests on AMD Zen 5 (family 26) or Intel Xeon 6 (family 6, model 173 Granite Rapids or 175
-# Sierra Forest). Other jobs stop after the check, so more jobs are started than machines needed.
+# tests on the CPU models that never failed in earlier rounds: AMD EPYC 9V45, Intel Xeon
+# Platinum 8370C and Intel Xeon 6973P-C. Other jobs stop after the check (and show as
+# successful), so far more jobs are started than machines needed.
 # Runs alternate on the same machine between:
 #  - DIAG_CPU=1: CPU sampler + "cpu test=" lines (adds a few ms before the test's next action)
 #  - DIAG_CPU=0: no sampler, only in-memory timestamps, so the test timing is unchanged
@@ -27,18 +28,22 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
                 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
-                41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60]
+                41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
+                61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80,
+                81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100,
+                101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120]
     steps:
-      - name: Check CPU (Zen 5 or Xeon 6 only)
+      - name: Check CPU (EPYC 9V45, Xeon 8370C or Xeon 6973P-C only)
         id: cpu
         run: |
           vendor=$(awk -F': ' '/^vendor_id/{print $2; exit}' /proc/cpuinfo)
           family=$(awk -F': ' '/^cpu family/{print $2; exit}' /proc/cpuinfo)
           model=$(awk -F': ' '/^model\t/{print $2; exit}' /proc/cpuinfo)
           name=$(awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo)
-          ok=false
-          if [ "$vendor" = AuthenticAMD ] && [ "$family" = 26 ]; then ok=true; fi
-          if [ "$vendor" = GenuineIntel ] && [ "$family" = 6 ] && { [ "$model" = 173 ] || [ "$model" = 175 ]; }; then ok=true; fi
+          case "$name" in
+            *"EPYC 9V45"*|*"8370C"*|*"6973P-C"*) ok=true ;;
+            *) ok=false ;;
+          esac
           echo "cpu: $name (vendor=$vendor family=$family model=$model) -> run tests: $ok"
           echo "ok=$ok" >> "$GITHUB_OUTPUT"
           echo "### repeat ${{ matrix.shard }}: $name (family $family, model $model), run tests: $ok" >> "$GITHUB_STEP_SUMMARY"
