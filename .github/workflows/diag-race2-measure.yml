@@ -1,0 +1,116 @@
+# Throwaway diagnostic workflow for FLINK-40789 (fork only, do not upstream).
+# Runs the PR branch code (cooldown fix, honest wait, JVM warm-up, early-start resubmit) and measures
+# how long the second TaskManager's slots take to reach the JobMaster, together with whole-system
+# metrics in milliseconds, on 20 plain 4 vCPU runners (any CPU type).
+#  - .github/diag/runner-info.sh: runner hardware and environment at job start
+#  - .github/diag/sysmon.py: separate sampler process, 10 ms system counters (per-CPU run and
+#    run-queue wait from /proc/schedstat, runnable tasks, CPU pressure, context switches),
+#    100 ms memory/disk/network/steal, 250 ms per-JVM CPU and run-queue wait
+#  - .github/diag/log4j2-diag.properties: slot request -> offer chain and scheduler decisions with
+#    epoch-ms timestamps and the JVM pid, so log events line up with the samples
+# The test code has no in-JVM instrumentation; the logs are split per submitted job.
+name: "Diag race2 measure"
+on:
+  push:
+    branches: [diag-race2-measure]
+permissions: read-all
+jobs:
+  repeat:
+    name: "repeat ${{ matrix.shard }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      # repo.maven.apache.org answers 429 (and sometimes 404) to some runners, so the wrapper and
+      # the dependencies come from Google's Central mirror
+      MVNW_REPOURL: https://maven-central.storage-download.googleapis.com/maven2
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: maven
+      - name: Use Google's Maven Central mirror
+        run: |
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<EOF
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <url>${MVNW_REPOURL}/</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+      - name: Runner information
+        run: |
+          mkdir -p diag
+          sudo sysctl -w kernel.sched_schedstats=1 || true
+          bash .github/diag/runner-info.sh | tee diag/runner-info.txt
+      - name: Build flink-runtime
+        run: |
+          MVN=./mvnw
+          if ! ./mvnw -B -q -v > /dev/null 2>&1; then
+            rm -f .mvn/wrapper/maven-wrapper.jar
+            sleep 10
+            if ! ./mvnw -B -q -v > /dev/null 2>&1; then
+              echo "maven wrapper unusable on this runner, installing Maven 3.9.16 directly"
+              sum=$(sed -n 's/^distributionSha256Sum=//p' .mvn/wrapper/maven-wrapper.properties)
+              curl -fsSL --retry 5 --retry-all-errors -o /tmp/maven.zip "$MVNW_REPOURL/org/apache/maven/apache-maven/3.9.16/apache-maven-3.9.16-bin.zip"
+              echo "$sum  /tmp/maven.zip" | sha256sum -c -
+              unzip -q /tmp/maven.zip -d /tmp
+              MVN=/tmp/apache-maven-3.9.16/bin/mvn
+            fi
+          fi
+          echo "MVN=$MVN" >> "$GITHUB_ENV"
+          $MVN -B install -DskipTests -Dfast -Pskip-webui-build -Djdk17 -Pjava17-target -pl flink-runtime -am -T1C
+      - name: Start system sampler
+        run: |
+          nohup python3 .github/diag/sysmon.py diag/sysmon.csv > diag/sysmon.out 2>&1 &
+          echo $! > diag/sysmon.pid
+          sleep 2; grep -c '^S' diag/sysmon.csv
+      - name: Run both rescale ITCases 30 times
+        run: |
+          set +e
+          : > diag/results.txt
+          events='RESDIAG|RETRY:|Starting allocation of slot|Receive slot request|Establish JobManager connection|Offer reserved slots|slot offers from TaskExecutor|Transitioning from|resources are met|Transition from state|Registering TaskManager'
+          for i in $(seq 1 30); do
+            rm -rf flink-runtime/target/surefire-reports
+            mkdir -p diag/logs-$i
+            s=$(date +%s%3N)
+            LOG4J_CONFIGURATION_FILE="$PWD/.github/diag/log4j2-diag.properties" RESDIAG_LOG_DIR="$PWD/diag/logs-$i" \
+              $MVN -B -pl flink-runtime -Djdk17 -Pjava17-target test \
+              -Dtest='RescaleTimelineITCase,RescaleTimelineHistoryEnabledITCase' -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false \
+              -Dflink.forkCountUnitTest=2 -Dflink.XmxUnitTest=1536m -Dflink.reuseForks=false -Dpekko.rpc.force-invocation-serialization \
+              -Dcheckstyle.skip -Drat.skip -Dspotless.check.skip=true > diag/iter-$i.log 2>&1
+            rc=$?
+            echo "iter $i rc=$rc startMs=$s endMs=$(date +%s%3N)" | tee -a diag/results.txt
+            for f in diag/logs-$i/*.log; do grep -E "$events" "$f" | gzip > "$f.events.gz"; rm -f "$f"; done
+            mkdir -p diag/reports-$i
+            cp flink-runtime/target/surefire-reports/*.txt diag/reports-$i/ 2>/dev/null
+            grep -h "Tests run:" diag/reports-$i/*.txt | tee -a diag/results.txt
+          done
+          exit 0
+      - name: Stop system sampler
+        if: always()
+        run: |
+          kill -TERM "$(cat diag/sysmon.pid)" 2>/dev/null; sleep 2
+          gzip -f diag/sysmon.csv || true
+          ls -la diag | head -5
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### repeat ${{ matrix.shard }}: $(grep -m1 'Model name' diag/runner-info.txt | sed 's/.*: *//')"; echo '```'; cat diag/results.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diag-cpu-repeat-${{ matrix.shard }}
+          path: diag/
