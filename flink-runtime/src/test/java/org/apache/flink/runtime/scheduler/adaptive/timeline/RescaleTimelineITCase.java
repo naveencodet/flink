@@ -331,25 +331,33 @@ class RescaleTimelineITCase extends RescaleTimelineITCaseBase {
     @TestTemplate
     void testRecordNonTerminatedRescaleMergingWithNewRecoverableFailureTriggerCause()
             throws Exception {
-        final MiniCluster miniCluster = miniClusterResource.getMiniCluster();
-        final JobGraph jobGraph = createBlockingJobGraph(PARALLELISM);
-
-        miniCluster.submitJob(jobGraph).join();
-
-        waitForVertexParallelismReachedAndJobRunning(jobGraph, JOB_VERTEX_ID, PARALLELISM);
-
-        updateJobResourceRequirements(miniCluster, jobGraph, 1, PARALLELISM * 2);
-
-        miniCluster.terminateTaskManager(0);
-
-        // Wait for the failover to complete before snapshotting: the merge that re-stamps the
-        // trigger cause to RECOVERABLE_FAILOVER runs before the job is RUNNING again at the
-        // reduced parallelism (one TaskManager left).
-        waitForVertexParallelismReachedAndJobRunning(
-                jobGraph, JOB_VERTEX_ID, NUMBER_SLOTS_PER_TASK_MANAGER);
-
         final ExecutionGraphInfo executionGraphInfo =
-                miniCluster.getExecutionGraphInfo(jobGraph.getJobID()).join();
+                runRetryingCooldownRace(
+                        configuration,
+                        miniCluster -> {
+                            final JobGraph jobGraph = createBlockingJobGraph(PARALLELISM);
+
+                            miniCluster.submitJob(jobGraph).join();
+
+                            waitForVertexParallelismReachedAndJobRunning(
+                                    jobGraph, JOB_VERTEX_ID, PARALLELISM);
+
+                            waitForCooldownToPass(jobGraph);
+
+                            updateJobResourceRequirements(
+                                    miniCluster, jobGraph, 1, PARALLELISM * 2);
+
+                            miniCluster.terminateTaskManager(0);
+
+                            // Wait for the failover to complete before snapshotting: the merge
+                            // that re-stamps the trigger cause to RECOVERABLE_FAILOVER runs before
+                            // the job is RUNNING again at the reduced parallelism (one TaskManager
+                            // left).
+                            waitForVertexParallelismReachedAndJobRunning(
+                                    jobGraph, JOB_VERTEX_ID, NUMBER_SLOTS_PER_TASK_MANAGER);
+
+                            return miniCluster.getExecutionGraphInfo(jobGraph.getJobID()).join();
+                        });
         runAdaptedParameterizedAssertion(
                 executionGraphInfo,
                 () -> {
@@ -364,17 +372,24 @@ class RescaleTimelineITCase extends RescaleTimelineITCaseBase {
 
     @TestTemplate
     void testRecordInProgressRescale() throws Exception {
-        final MiniCluster miniCluster = miniClusterResource.getMiniCluster();
-        final JobGraph jobGraph = createBlockingJobGraph(PARALLELISM);
-
-        miniCluster.submitJob(jobGraph).join();
-
-        waitForVertexParallelismReachedAndJobRunning(jobGraph, JOB_VERTEX_ID, PARALLELISM);
-
-        updateJobResourceRequirements(miniCluster, jobGraph, 1, PARALLELISM * 2);
-
         final ExecutionGraphInfo executionGraphInfo =
-                miniCluster.getExecutionGraphInfo(jobGraph.getJobID()).join();
+                runRetryingCooldownRace(
+                        configuration,
+                        miniCluster -> {
+                            final JobGraph jobGraph = createBlockingJobGraph(PARALLELISM);
+
+                            miniCluster.submitJob(jobGraph).join();
+
+                            waitForVertexParallelismReachedAndJobRunning(
+                                    jobGraph, JOB_VERTEX_ID, PARALLELISM);
+
+                            waitForCooldownToPass(jobGraph);
+
+                            updateJobResourceRequirements(
+                                    miniCluster, jobGraph, 1, PARALLELISM * 2);
+
+                            return miniCluster.getExecutionGraphInfo(jobGraph.getJobID()).join();
+                        });
         runAdaptedParameterizedAssertion(
                 executionGraphInfo,
                 () -> {
