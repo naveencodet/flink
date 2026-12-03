@@ -1,14 +1,13 @@
 # Throwaway diagnostic workflow for FLINK-40789 (fork only, do not upstream).
-# Loops both rescale ITCase classes on plain 4 vCPU runners with 2 surefire JVMs, like CI.
-# GitHub does not let a job pick its CPU, so every job checks its CPU first and only runs the
-# tests on the CPU models that never failed in earlier rounds: AMD EPYC 9V45, Intel Xeon
-# Platinum 8370C and Intel Xeon 6973P-C. Other jobs stop after the check (and show as
-# successful), so far more jobs are started than machines needed.
-# Runs alternate on the same machine between:
-#  - DIAG_CPU=1: CPU sampler + "cpu test=" lines (adds a few ms before the test's next action)
-#  - DIAG_CPU=0: no sampler, only in-memory timestamps, so the test timing is unchanged
-# Every test logs a "timeline test=" line in tearDown: test-side events (wait, parallelismOk,
-# running, update, updateAck, terminateTM, cancel) and the JobMaster's rescale history.
+# Measures how long the second TaskManager's slots take to reach the JobMaster, together with
+# whole-system metrics in milliseconds, on 20 plain 4 vCPU runners (any CPU type).
+#  - .github/diag/runner-info.sh: runner hardware and environment at job start
+#  - .github/diag/sysmon.py: separate sampler process, 10 ms system counters (per-CPU run and
+#    run-queue wait from /proc/schedstat, runnable tasks, CPU pressure, context switches),
+#    100 ms memory/disk/network/steal, 250 ms per-JVM CPU and run-queue wait
+#  - .github/diag/log4j2-diag.properties: slot request -> offer chain and scheduler decisions with
+#    epoch-ms timestamps and the JVM pid, so log events line up with the samples
+# All 30 runs per machine use DIAG_CPU=0 (no in-JVM sampler), so the test timing is unchanged.
 name: "Diag CPU 4c"
 on:
   push:
@@ -20,45 +19,23 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
-      # repo.maven.apache.org answers 429 (and sometimes 404) to some runners, notably the
-      # Xeon 6 ones, so the wrapper and the dependencies come from Google's Central mirror
+      # repo.maven.apache.org answers 429 (and sometimes 404) to some runners, so the wrapper and
+      # the dependencies come from Google's Central mirror
       MVNW_REPOURL: https://maven-central.storage-download.googleapis.com/maven2
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-                21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
-                41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
-                61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80,
-                81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100,
-                101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     steps:
-      - name: Check CPU (EPYC 9V45, Xeon 8370C or Xeon 6973P-C only)
-        id: cpu
-        run: |
-          vendor=$(awk -F': ' '/^vendor_id/{print $2; exit}' /proc/cpuinfo)
-          family=$(awk -F': ' '/^cpu family/{print $2; exit}' /proc/cpuinfo)
-          model=$(awk -F': ' '/^model\t/{print $2; exit}' /proc/cpuinfo)
-          name=$(awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo)
-          case "$name" in
-            *"EPYC 9V45"*|*"8370C"*|*"6973P-C"*) ok=true ;;
-            *) ok=false ;;
-          esac
-          echo "cpu: $name (vendor=$vendor family=$family model=$model) -> run tests: $ok"
-          echo "ok=$ok" >> "$GITHUB_OUTPUT"
-          echo "### repeat ${{ matrix.shard }}: $name (family $family, model $model), run tests: $ok" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v7
-        if: steps.cpu.outputs.ok == 'true'
         with:
           persist-credentials: false
       - uses: actions/setup-java@v4
-        if: steps.cpu.outputs.ok == 'true'
         with:
           distribution: temurin
           java-version: 17
           cache: maven
       - name: Use Google's Maven Central mirror
-        if: steps.cpu.outputs.ok == 'true'
         run: |
           mkdir -p ~/.m2
           cat > ~/.m2/settings.xml <<EOF
@@ -72,19 +49,13 @@ jobs:
             </mirrors>
           </settings>
           EOF
-          cat ~/.m2/settings.xml
-      - name: Instance details
-        if: steps.cpu.outputs.ok == 'true'
+      - name: Runner information
         run: |
           mkdir -p diag
-          { echo "== nproc"; nproc; echo "== lscpu"; lscpu; echo "== free -m"; free -m; echo "== uname"; uname -a;
-            echo "== /proc/pressure/cpu"; cat /proc/pressure/cpu || true; echo "== cgroup"; cat /proc/self/cgroup;
-            echo "== azure vmSize"; curl -s --max-time 3 -H Metadata:true "http://169.254.169.254/metadata/instance/compute/vmSize?api-version=2021-02-01&format=text" || echo unavailable; echo; } | tee diag/instance.txt
+          sudo sysctl -w kernel.sched_schedstats=1 || true
+          bash .github/diag/runner-info.sh | tee diag/runner-info.txt
       - name: Build flink-runtime
-        if: steps.cpu.outputs.ok == 'true'
         run: |
-          # If the wrapper still cannot bootstrap, download Maven 3.9.16 from the mirror, checked
-          # against the distributionSha256Sum in .mvn/wrapper/maven-wrapper.properties.
           MVN=./mvnw
           if ! ./mvnw -B -q -v > /dev/null 2>&1; then
             rm -f .mvn/wrapper/maven-wrapper.jar
@@ -100,32 +71,45 @@ jobs:
           fi
           echo "MVN=$MVN" >> "$GITHUB_ENV"
           $MVN -B install -DskipTests -Dfast -Pskip-webui-build -Djdk17 -Pjava17-target -pl flink-runtime -am -T1C
+      - name: Start system sampler
+        run: |
+          nohup python3 .github/diag/sysmon.py diag/sysmon.csv > diag/sysmon.out 2>&1 &
+          echo $! > diag/sysmon.pid
+          sleep 2; grep -c '^S' diag/sysmon.csv
       - name: Run both rescale ITCases 30 times
-        if: steps.cpu.outputs.ok == 'true'
         run: |
           set +e
           : > diag/results.txt
+          events='RESDIAG|Starting allocation of slot|Receive slot request|Establish JobManager connection|Offer reserved slots|slot offers from TaskExecutor|Transitioning from|resources are met|Transition from state|Registering TaskManager'
           for i in $(seq 1 30); do
-            mode=$(( i % 2 ))
             rm -rf flink-runtime/target/surefire-reports
-            s=$(date +%s)
-            DIAG_CPU=$mode RESDIAG_FILE="$PWD/diag/resdiag-iter-$i.txt" $MVN -B -pl flink-runtime -Djdk17 -Pjava17-target test \
+            mkdir -p diag/logs-$i
+            s=$(date +%s%3N)
+            DIAG_CPU=0 LOG4J_CONFIGURATION_FILE="$PWD/.github/diag/log4j2-diag.properties" RESDIAG_LOG_DIR="$PWD/diag/logs-$i" \
+              RESDIAG_FILE="$PWD/diag/resdiag-iter-$i.txt" $MVN -B -pl flink-runtime -Djdk17 -Pjava17-target test \
               -Dtest='RescaleTimelineITCase,RescaleTimelineHistoryEnabledITCase' -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false \
               -Dflink.forkCountUnitTest=2 -Dflink.XmxUnitTest=1536m -Dflink.reuseForks=false -Dpekko.rpc.force-invocation-serialization \
               -Dcheckstyle.skip -Drat.skip -Dspotless.check.skip=true > diag/iter-$i.log 2>&1
             rc=$?
-            echo "iter $i diagCpu=$mode rc=$rc secs=$(( $(date +%s) - s ))" | tee -a diag/results.txt
+            echo "iter $i rc=$rc startMs=$s endMs=$(date +%s%3N)" | tee -a diag/results.txt
+            for f in diag/logs-$i/*.log; do grep -E "$events" "$f" | gzip > "$f.events.gz"; rm -f "$f"; done
             mkdir -p diag/reports-$i
             cp flink-runtime/target/surefire-reports/*.txt diag/reports-$i/ 2>/dev/null
             grep -h "Tests run:" diag/reports-$i/*.txt | tee -a diag/results.txt
           done
           exit 0
-      - name: Summary
-        if: always() && steps.cpu.outputs.ok == 'true'
+      - name: Stop system sampler
+        if: always()
         run: |
-          { echo '```'; cat diag/results.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+          kill -TERM "$(cat diag/sysmon.pid)" 2>/dev/null; sleep 2
+          gzip -f diag/sysmon.csv || true
+          ls -la diag | head -5
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### repeat ${{ matrix.shard }}: $(grep -m1 'Model name' diag/runner-info.txt | sed 's/.*: *//')"; echo '```'; cat diag/results.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@v7
-        if: always() && steps.cpu.outputs.ok == 'true'
+        if: always()
         with:
           name: diag-cpu-repeat-${{ matrix.shard }}
           path: diag/
