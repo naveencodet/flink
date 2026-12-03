@@ -18,6 +18,10 @@ jobs:
     name: "repeat ${{ matrix.shard }}"
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    env:
+      # repo.maven.apache.org answers 429 (and sometimes 404) to some runners, notably the
+      # Xeon 6 ones, so the wrapper and the dependencies come from Google's Central mirror
+      MVNW_REPOURL: https://maven-central.storage-download.googleapis.com/maven2
     strategy:
       fail-fast: false
       matrix:
@@ -48,6 +52,22 @@ jobs:
           distribution: temurin
           java-version: 17
           cache: maven
+      - name: Use Google's Maven Central mirror
+        if: steps.cpu.outputs.ok == 'true'
+        run: |
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<EOF
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <url>${MVNW_REPOURL}/</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+          cat ~/.m2/settings.xml
       - name: Instance details
         if: steps.cpu.outputs.ok == 'true'
         run: |
@@ -58,9 +78,8 @@ jobs:
       - name: Build flink-runtime
         if: steps.cpu.outputs.ok == 'true'
         run: |
-          # On some runners the maven-wrapper.jar download keeps failing its SHA-256 check.
-          # Fall back to the Maven 3.9.16 distribution from Maven Central, checked against the
-          # distributionSha256Sum in .mvn/wrapper/maven-wrapper.properties.
+          # If the wrapper still cannot bootstrap, download Maven 3.9.16 from the mirror, checked
+          # against the distributionSha256Sum in .mvn/wrapper/maven-wrapper.properties.
           MVN=./mvnw
           if ! ./mvnw -B -q -v > /dev/null 2>&1; then
             rm -f .mvn/wrapper/maven-wrapper.jar
@@ -68,7 +87,7 @@ jobs:
             if ! ./mvnw -B -q -v > /dev/null 2>&1; then
               echo "maven wrapper unusable on this runner, installing Maven 3.9.16 directly"
               sum=$(sed -n 's/^distributionSha256Sum=//p' .mvn/wrapper/maven-wrapper.properties)
-              curl -fsSL --retry 3 -o /tmp/maven.zip https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.16/apache-maven-3.9.16-bin.zip
+              curl -fsSL --retry 5 --retry-all-errors -o /tmp/maven.zip "$MVNW_REPOURL/org/apache/maven/apache-maven/3.9.16/apache-maven-3.9.16-bin.zip"
               echo "$sum  /tmp/maven.zip" | sha256sum -c -
               unzip -q /tmp/maven.zip -d /tmp
               MVN=/tmp/apache-maven-3.9.16/bin/mvn
