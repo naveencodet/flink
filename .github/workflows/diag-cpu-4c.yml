@@ -1,5 +1,8 @@
 # Throwaway diagnostic workflow for FLINK-40789 (fork only, do not upstream).
 # Loops both rescale ITCase classes on plain 4 vCPU runners with 2 surefire JVMs, like CI.
+# GitHub does not let a job pick its CPU, so every job checks its CPU first and only runs the
+# tests on AMD Zen 5 (family 26) or Intel Xeon 6 (family 6, model 173 Granite Rapids or 175
+# Sierra Forest). Other jobs stop after the check, so more jobs are started than machines needed.
 # Runs alternate on the same machine between:
 #  - DIAG_CPU=1: CPU sampler + "cpu test=" lines (adds a few ms before the test's next action)
 #  - DIAG_CPU=0: no sampler, only in-memory timestamps, so the test timing is unchanged
@@ -18,34 +21,63 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+                21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+                41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60]
     steps:
+      - name: Check CPU (Zen 5 or Xeon 6 only)
+        id: cpu
+        run: |
+          vendor=$(awk -F': ' '/^vendor_id/{print $2; exit}' /proc/cpuinfo)
+          family=$(awk -F': ' '/^cpu family/{print $2; exit}' /proc/cpuinfo)
+          model=$(awk -F': ' '/^model\t/{print $2; exit}' /proc/cpuinfo)
+          name=$(awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo)
+          ok=false
+          if [ "$vendor" = AuthenticAMD ] && [ "$family" = 26 ]; then ok=true; fi
+          if [ "$vendor" = GenuineIntel ] && [ "$family" = 6 ] && { [ "$model" = 173 ] || [ "$model" = 175 ]; }; then ok=true; fi
+          echo "cpu: $name (vendor=$vendor family=$family model=$model) -> run tests: $ok"
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+          echo "### repeat ${{ matrix.shard }}: $name (family $family, model $model), run tests: $ok" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v7
+        if: steps.cpu.outputs.ok == 'true'
         with:
           persist-credentials: false
       - uses: actions/setup-java@v4
+        if: steps.cpu.outputs.ok == 'true'
         with:
           distribution: temurin
           java-version: 17
           cache: maven
       - name: Instance details
+        if: steps.cpu.outputs.ok == 'true'
         run: |
           mkdir -p diag
           { echo "== nproc"; nproc; echo "== lscpu"; lscpu; echo "== free -m"; free -m; echo "== uname"; uname -a;
             echo "== /proc/pressure/cpu"; cat /proc/pressure/cpu || true; echo "== cgroup"; cat /proc/self/cgroup;
             echo "== azure vmSize"; curl -s --max-time 3 -H Metadata:true "http://169.254.169.254/metadata/instance/compute/vmSize?api-version=2021-02-01&format=text" || echo unavailable; echo; } | tee diag/instance.txt
       - name: Build flink-runtime
+        if: steps.cpu.outputs.ok == 'true'
         run: |
-          # a corrupt maven-wrapper.jar download fails the SHA-256 check and stays on disk, so
-          # delete it before retrying
-          for attempt in 1 2 3; do
-            ./mvnw -B install -DskipTests -Dfast -Pskip-webui-build -Djdk17 -Pjava17-target -pl flink-runtime -am -T1C && exit 0
-            echo "build attempt $attempt failed"
+          # On some runners the maven-wrapper.jar download keeps failing its SHA-256 check.
+          # Fall back to the Maven 3.9.16 distribution from Maven Central, checked against the
+          # distributionSha256Sum in .mvn/wrapper/maven-wrapper.properties.
+          MVN=./mvnw
+          if ! ./mvnw -B -q -v > /dev/null 2>&1; then
             rm -f .mvn/wrapper/maven-wrapper.jar
-            sleep 30
-          done
-          exit 1
+            sleep 10
+            if ! ./mvnw -B -q -v > /dev/null 2>&1; then
+              echo "maven wrapper unusable on this runner, installing Maven 3.9.16 directly"
+              sum=$(sed -n 's/^distributionSha256Sum=//p' .mvn/wrapper/maven-wrapper.properties)
+              curl -fsSL --retry 3 -o /tmp/maven.zip https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.16/apache-maven-3.9.16-bin.zip
+              echo "$sum  /tmp/maven.zip" | sha256sum -c -
+              unzip -q /tmp/maven.zip -d /tmp
+              MVN=/tmp/apache-maven-3.9.16/bin/mvn
+            fi
+          fi
+          echo "MVN=$MVN" >> "$GITHUB_ENV"
+          $MVN -B install -DskipTests -Dfast -Pskip-webui-build -Djdk17 -Pjava17-target -pl flink-runtime -am -T1C
       - name: Run both rescale ITCases 30 times
+        if: steps.cpu.outputs.ok == 'true'
         run: |
           set +e
           : > diag/results.txt
@@ -53,7 +85,7 @@ jobs:
             mode=$(( i % 2 ))
             rm -rf flink-runtime/target/surefire-reports
             s=$(date +%s)
-            DIAG_CPU=$mode RESDIAG_FILE="$PWD/diag/resdiag-iter-$i.txt" ./mvnw -B -pl flink-runtime -Djdk17 -Pjava17-target test \
+            DIAG_CPU=$mode RESDIAG_FILE="$PWD/diag/resdiag-iter-$i.txt" $MVN -B -pl flink-runtime -Djdk17 -Pjava17-target test \
               -Dtest='RescaleTimelineITCase,RescaleTimelineHistoryEnabledITCase' -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false \
               -Dflink.forkCountUnitTest=2 -Dflink.XmxUnitTest=1536m -Dflink.reuseForks=false -Dpekko.rpc.force-invocation-serialization \
               -Dcheckstyle.skip -Drat.skip -Dspotless.check.skip=true > diag/iter-$i.log 2>&1
@@ -65,11 +97,11 @@ jobs:
           done
           exit 0
       - name: Summary
-        if: always()
+        if: always() && steps.cpu.outputs.ok == 'true'
         run: |
-          { echo "### repeat ${{ matrix.shard }}"; echo '```'; cat diag/results.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+          { echo '```'; cat diag/results.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@v7
-        if: always()
+        if: always() && steps.cpu.outputs.ok == 'true'
         with:
           name: diag-cpu-repeat-${{ matrix.shard }}
           path: diag/
