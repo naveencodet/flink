@@ -89,55 +89,71 @@ class RescaleTimelineHistoryEnabledITCase extends RescaleTimelineITCaseBase {
 
     @Test
     void testRescaleTerminatedByJobCancelled() throws Exception {
-        startCluster(createEnabledConfiguration());
+        final Configuration configuration = createEnabledConfiguration();
+        startCluster(configuration);
 
-        final MiniCluster miniCluster = miniClusterResource.getMiniCluster();
-        final JobGraph jobGraph = createBlockingJobGraph(PARALLELISM);
+        final List<Rescale> rescaleHistory =
+                rescaleHistoryOf(
+                        runRetryingCooldownRace(
+                                configuration,
+                                miniCluster -> {
+                                    final JobGraph jobGraph = createBlockingJobGraph(PARALLELISM);
 
-        miniCluster.submitJob(jobGraph).join();
+                                    miniCluster.submitJob(jobGraph).join();
 
-        waitForVertexParallelismReachedAndJobRunning(jobGraph, JOB_VERTEX_ID, PARALLELISM);
+                                    waitForVertexParallelismReachedAndJobRunning(
+                                            jobGraph, JOB_VERTEX_ID, PARALLELISM);
 
-        updateJobResourceRequirements(miniCluster, jobGraph, 1, PARALLELISM * 2);
+                                    waitForCooldownToPass(jobGraph);
 
-        miniCluster.cancelJob(jobGraph.getJobID());
+                                    updateJobResourceRequirements(
+                                            miniCluster, jobGraph, 1, PARALLELISM * 2);
 
-        waitUntilConditionWithTimeout(
-                () -> {
-                    List<Rescale> rescaleHistory = getRescaleHistory(miniCluster, jobGraph);
-                    return hasRescaleHistoryMetCondition(
-                            rescaleHistory, 2, TerminatedReason.JOB_CANCELED);
-                },
-                10000);
+                                    miniCluster.cancelJob(jobGraph.getJobID());
+
+                                    return waitUntilLatestRescaleTerminated(
+                                            miniCluster, jobGraph, 2);
+                                }));
+
+        assertThat(rescaleHistory).hasSize(2);
+        assertTerminalRelatedFields(rescaleHistory.get(0), TerminatedReason.JOB_CANCELED);
     }
 
     @Test
     void testRescaleTerminatedByJobFailed() throws Exception {
-        startCluster(createEnabledConfiguration());
+        final Configuration configuration = createEnabledConfiguration();
+        startCluster(configuration);
 
-        final MiniCluster miniCluster = miniClusterResource.getMiniCluster();
-        final JobGraph jobGraph = createBlockingJobGraph(PARALLELISM);
+        final List<Rescale> rescaleHistory =
+                rescaleHistoryOf(
+                        runRetryingCooldownRace(
+                                configuration,
+                                miniCluster -> {
+                                    final JobGraph jobGraph = createBlockingJobGraph(PARALLELISM);
 
-        miniCluster.submitJob(jobGraph).join();
+                                    miniCluster.submitJob(jobGraph).join();
 
-        waitForVertexParallelismReachedAndJobRunning(jobGraph, JOB_VERTEX_ID, PARALLELISM);
+                                    waitForVertexParallelismReachedAndJobRunning(
+                                            jobGraph, JOB_VERTEX_ID, PARALLELISM);
 
-        miniCluster.terminateTaskManager(1);
+                                    miniCluster.terminateTaskManager(1);
 
-        waitForVertexParallelismReachedAndJobRunning(
-                jobGraph, JOB_VERTEX_ID, NUMBER_SLOTS_PER_TASK_MANAGER);
+                                    waitForVertexParallelismReachedAndJobRunning(
+                                            jobGraph, JOB_VERTEX_ID, NUMBER_SLOTS_PER_TASK_MANAGER);
 
-        updateJobResourceRequirements(miniCluster, jobGraph, 1, PARALLELISM * 2);
+                                    waitForCooldownToPass(jobGraph);
 
-        miniCluster.terminateTaskManager(0);
+                                    updateJobResourceRequirements(
+                                            miniCluster, jobGraph, 1, PARALLELISM * 2);
 
-        waitUntilConditionWithTimeout(
-                () -> {
-                    List<Rescale> rescaleHistory = getRescaleHistory(miniCluster, jobGraph);
-                    return hasRescaleHistoryMetCondition(
-                            rescaleHistory, 3, TerminatedReason.JOB_FAILED);
-                },
-                10000);
+                                    miniCluster.terminateTaskManager(0);
+
+                                    return waitUntilLatestRescaleTerminated(
+                                            miniCluster, jobGraph, 3);
+                                }));
+
+        assertThat(rescaleHistory).hasSize(3);
+        assertTerminalRelatedFields(rescaleHistory.get(0), TerminatedReason.JOB_FAILED);
     }
 
     @Test
@@ -256,6 +272,18 @@ class RescaleTimelineHistoryEnabledITCase extends RescaleTimelineITCaseBase {
                 Duration.ofMillis(timeoutMillis),
                 Duration.ofMillis(RETRY_INTERVAL_MILLIS),
                 "Condition was not met within " + timeoutMillis + " ms.");
+    }
+
+    private ExecutionGraphInfo waitUntilLatestRescaleTerminated(
+            MiniCluster miniCluster, JobGraph jobGraph, int expectedSize) throws Exception {
+        waitUntilConditionWithTimeout(
+                () -> {
+                    List<Rescale> rescaleHistory = getRescaleHistory(miniCluster, jobGraph);
+                    return rescaleHistory.size() == expectedSize
+                            && rescaleHistory.get(0).getTerminatedReason() != null;
+                },
+                10000);
+        return miniCluster.getExecutionGraphInfo(jobGraph.getJobID()).get();
     }
 
     private boolean hasRescaleHistoryMetCondition(
