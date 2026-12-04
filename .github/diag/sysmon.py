@@ -8,7 +8,8 @@ Writes CSV records with epoch-millisecond timestamps so they line up with the Fl
   M,<t_ms>,<mem_avail_kb>,<psi_mem_some_us>,<psi_io_some_us>,<disk_sectors_rd>,
     <disk_sectors_wr>,<disk_io_ms>,<net_rx_bytes>,<net_tx_bytes>                 every 100 ms
   P,<t_ms>,<pid>,<kind>,<utime+stime ticks>,<threads>,<vol_ctxt>,<nonvol_ctxt>,
-    <threads_run_ns>,<threads_runq_wait_ns>                                       every 250 ms
+    <threads_run_ns>,<threads_runq_wait_ns>,<jit_run_ns>,<gc_run_ns>,<vm_run_ns>  every 250 ms
+    (jit = compiler threads, gc = GC/G1 threads, vm = VM Thread; JVMs found every 250 ms)
   X,<t_ms>,<sampler_cpu_ms>,<late_ticks>                                           every 1 s
 Usage: sysmon.py <out.csv>   (stops on SIGTERM)
 """
@@ -129,15 +130,42 @@ def proc_sample(pid):
         elif line.startswith("nonvoluntary_ctxt_switches"):
             nonvol = line.split()[1]
     run = wait = 0
+    by_kind = {"jit": 0, "gc": 0, "vm": 0}
     try:
         for tid in os.listdir("/proc/%s/task" % pid):
             s = read("/proc/%s/task/%s/schedstat" % (pid, tid)).split()
             if len(s) >= 2:
                 run += int(s[0])
                 wait += int(s[1])
+                kind = thread_kind(pid, tid)
+                if kind in by_kind:
+                    by_kind[kind] += int(s[0])
     except OSError:
         pass
-    return "%d,%s,%s,%s,%d,%d" % (ticks, threads, vol, nonvol, run, wait)
+    return "%d,%s,%s,%s,%d,%d,%d,%d,%d" % (
+        ticks, threads, vol, nonvol, run, wait, by_kind["jit"], by_kind["gc"], by_kind["vm"])
+
+
+thread_kinds = {}
+
+
+def thread_kind(pid, tid):
+    key = (pid, tid)
+    kind = thread_kinds.get(key)
+    if kind is None:
+        comm = read("/proc/%s/task/%s/comm" % (pid, tid)).strip()
+        if not comm:
+            return "app"
+        if "Compiler" in comm:
+            kind = "jit"
+        elif comm.startswith("GC Thread") or comm.startswith("G1 "):
+            kind = "gc"
+        elif comm == "VM Thread":
+            kind = "vm"
+        else:
+            kind = "app"
+        thread_kinds[key] = kind
+    return kind
 
 
 period = 0.010
@@ -157,8 +185,9 @@ while running:
         out.write("M,%s,%s,%s,%s,%d,%d,%d,%d,%d\n" % (
             now_ms, mem_avail(), psi("/proc/pressure/memory")[0], psi("/proc/pressure/io")[0],
             rd, wr, io, rx, tx))
-    if tick % 100 == 0:
+    if tick % 25 == 0:
         java = find_java()
+    if tick % 100 == 0:
         stat = read("/proc/%s/stat" % self_pid)
         f = stat[stat.rfind(")") + 2:].split()
         out.write("X,%s,%d,%d\n" % (now_ms, (int(f[11]) + int(f[12])) * 10, late))

@@ -126,7 +126,7 @@ under the License.
 		<flink.forkCountITCase>2</flink.forkCountITCase>
 		<flink.forkCountUnitTest>4</flink.forkCountUnitTest>
 		<flink.reuseForks>true</flink.reuseForks>
-		<flink.surefire.baseArgLine>-XX:+UseG1GC -Xms256m -XX:+IgnoreUnrecognizedVMOptions ${surefire.module.config}</flink.surefire.baseArgLine>
+		<flink.surefire.baseArgLine>-XX:+UseG1GC -Xms256m -XX:+IgnoreUnrecognizedVMOptions ${surefire.module.config} ${diag.jvmArgs}</flink.surefire.baseArgLine>
 		<flink.shaded.version>22.0</flink.shaded.version>
 		<flink.shaded.jackson.version>2.22.2</flink.shaded.jackson.version>
 		<flink.shaded.jsonpath.version>2.10.0</flink.shaded.jsonpath.version>
@@ -216,6 +216,8 @@ under the License.
 		     It MUST be a space-separated list not containing any newlines,
 		     of entries in the form '[-]{2}add-[opens|exports]=<module>/<package>=ALL-UNNAMED'.-->
 		<surefire.module.config/>
+		<!-- FLINK-40789 cold-start diagnostics (fork only, do not upstream): extra test JVM flags. -->
+		<diag.jvmArgs/>
 
 		<surefire.excludedGroups.github-actions/>
 		<surefire.excludedGroups.adaptive-scheduler/>

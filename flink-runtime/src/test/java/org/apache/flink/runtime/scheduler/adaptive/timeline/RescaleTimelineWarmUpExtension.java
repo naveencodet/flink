@@ -40,9 +40,30 @@ class RescaleTimelineWarmUpExtension implements BeforeAllCallback {
                 .getOrComputeIfAbsent("warm-up", key -> warmUp(), Duration.class);
     }
 
+    // DO NOT MERGE: cold-start diagnostics. DIAG_WARMUP=on (default) | off | pause.
+    private static final Duration DIAG_PAUSE = Duration.ofSeconds(2);
+
     private static Duration warmUp() {
+        final String mode = System.getenv().getOrDefault("DIAG_WARMUP", "on");
+        final org.slf4j.Logger log =
+                org.slf4j.LoggerFactory.getLogger(RescaleTimelineWarmUpExtension.class);
+        final long start = System.currentTimeMillis();
+        log.info("RESDIAG warm-up mode={} start", mode);
         try {
-            return MiniClusterWarmUp.run();
+            final Duration took;
+            if ("off".equals(mode)) {
+                took = Duration.ZERO;
+            } else if ("pause".equals(mode)) {
+                Thread.sleep(DIAG_PAUSE.toMillis());
+                took = DIAG_PAUSE;
+            } else {
+                took = MiniClusterWarmUp.run();
+            }
+            log.info(
+                    "RESDIAG warm-up mode={} done in {} ms",
+                    mode,
+                    System.currentTimeMillis() - start);
+            return took;
         } catch (Exception e) {
             throw new IllegalStateException("Warming up the JVM failed.", e);
         }
