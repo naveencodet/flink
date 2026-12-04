@@ -1,18 +1,14 @@
 # Throwaway diagnostic workflow for FLINK-40789 (fork only, do not upstream).
-# Does the JVM warm-up alone keep the second TaskManager inside the 50 ms window under load?
-# The early-start resubmit is OFF (DIAG_RESUBMIT=0: an early start is only logged, so the test
-# fails as before the fix) and the in-JVM sampler is ON (DIAG_SAMPLER=1) in every arm. Every
-# runner alternates four arms on the same machine, 40 iterations of both ITCases (10 per arm):
-#  - cold-hogs:    no warm-up, 6 background CPU hogs (yes > /dev/null) during the iteration
-#  - warmup-hogs:  warm-up extension, the same 6 CPU hogs
-#  - cold:         no warm-up, no hogs (sampler only)
-#  - warmup:       warm-up extension, no hogs (sampler only)
-# The cooldown-race fix stays on. Logging is the same as the cold-start run: slot-offer logs,
-# GC/safepoint/class-load/JIT buckets per test JVM and the 10 ms system sampler.
-name: "Diag warm-up under stress"
+# Does the JVM warm-up protect the failing test when it is the first test in a fresh JVM?
+# Every run executes ONE test, RescaleTimelineITCase#testRecordRescaleForRecoverableFailover with
+# the rescale history enabled (DIAG_PARAM=history), in its own new JVM. The early-start resubmit
+# is OFF (DIAG_RESUBMIT=0) and the in-JVM sampler is ON (DIAG_SAMPLER=1). 20 runners x 10 runs,
+# rotating four arms on each machine, 50 runs per arm in total:
+#  - cold, warmup, cold-hogs, warmup-hogs (hogs = 6 background CPU hogs, yes > /dev/null)
+name: "Diag single test"
 on:
   push:
-    branches: [diag-warmup-stress]
+    branches: [diag-single-test]
 permissions: read-all
 jobs:
   repeat:
@@ -26,8 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # shards 1-20 ran in the previous run of this commit's parent; these add 40 more runners
-        shard: [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -78,13 +73,13 @@ jobs:
           nohup python3 .github/diag/sysmon.py diag/sysmon.csv > diag/sysmon.out 2>&1 &
           echo $! > diag/sysmon.pid
           sleep 2; grep -c '^S' diag/sysmon.csv
-      - name: Run both rescale ITCases 40 times, rotating 4 arms
+      - name: Run the failing test 10 times, rotating 4 arms
         run: |
           set +e
           : > diag/results.txt
           events='RESDIAG|RETRY:|Warmed up the JVM|Starting allocation of slot|Receive slot request|Establish JobManager connection|Offer reserved slots|slot offers from TaskExecutor|Transitioning from|resources are met|Transition from state|Registering TaskManager'
           arms=(cold-hogs warmup-hogs cold warmup)
-          for i in $(seq 1 40); do
+          for i in $(seq 1 10); do
             arm=${arms[$(( (i - 1 + ${{ matrix.shard }}) % 4 ))]}
             warm=off; forks=2; extra=""
             case $arm in
@@ -98,9 +93,9 @@ jobs:
             mkdir -p diag/logs-$i diag/jvm-$i
             xlog="-Xlog:gc*=info,safepoint=info,class+load=info,jit+compilation=debug:file=$PWD/diag/jvm-$i/jvm-%p.log:timemillis,pid,tags:filecount=0"
             s=$(date +%s%3N)
-            DIAG_RESUBMIT=0 DIAG_SAMPLER=1 DIAG_WARMUP=$warm LOG4J_CONFIGURATION_FILE="$PWD/.github/diag/log4j2-diag.properties" RESDIAG_LOG_DIR="$PWD/diag/logs-$i" \
+            DIAG_PARAM=history DIAG_RESUBMIT=0 DIAG_SAMPLER=1 DIAG_WARMUP=$warm LOG4J_CONFIGURATION_FILE="$PWD/.github/diag/log4j2-diag.properties" RESDIAG_LOG_DIR="$PWD/diag/logs-$i" \
               timeout -k 30 900 $MVN -B -pl flink-runtime -Djdk17 -Pjava17-target test \
-              -Dtest='RescaleTimelineITCase,RescaleTimelineHistoryEnabledITCase' -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false \
+              -Dtest='RescaleTimelineITCase#testRecordRescaleForRecoverableFailover' -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false \
               -Dflink.forkCountUnitTest=$forks -Dflink.XmxUnitTest=1536m -Dflink.reuseForks=false -Dpekko.rpc.force-invocation-serialization \
               "-Ddiag.jvmArgs=$xlog $extra" \
               -Dcheckstyle.skip -Drat.skip -Dspotless.check.skip=true > diag/iter-$i.log 2>&1

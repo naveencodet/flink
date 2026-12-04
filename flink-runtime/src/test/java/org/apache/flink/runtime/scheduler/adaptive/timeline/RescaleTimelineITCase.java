@@ -63,6 +63,11 @@ class RescaleTimelineITCase extends RescaleTimelineITCaseBase {
         Configuration confNonEnabledRescaleHistory = createConfiguration();
         Configuration confEnabledRescaleHistory = createConfiguration();
         confEnabledRescaleHistory.set(WebOptions.MAX_ADAPTIVE_SCHEDULER_RESCALE_HISTORY_SIZE, 3);
+        // DO NOT MERGE: FLINK-40789 diagnostics. DIAG_PARAM=history runs only the variant with the
+        // rescale history enabled.
+        if ("history".equals(System.getenv("DIAG_PARAM"))) {
+            return Arrays.<Object[]>asList(new Object[] {confEnabledRescaleHistory});
+        }
         return Arrays.asList(
                 new Object[] {confNonEnabledRescaleHistory},
                 new Object[] {confEnabledRescaleHistory});
