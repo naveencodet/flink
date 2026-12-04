@@ -1,18 +1,18 @@
 # Throwaway diagnostic workflow for FLINK-40789 (fork only, do not upstream).
-# Re-verifies the cold-start cause of the late second TaskManager. Every runner alternates five
-# arms on the same machine, 40 iterations of both rescale timeline ITCases (8 per arm):
-#  - cold:    no warm-up (DIAG_WARMUP=off), 2 test JVMs at once
-#  - warmup:  the warm-up extension as in the PR (DIAG_WARMUP=on)
-#  - pause:   a 2 s sleep instead of the warm-up (DIAG_WARMUP=pause): time alone, no JIT work
-#  - lowjit:  cold, JIT limited to C1 (-XX:TieredStopAtLevel=1): is compile CPU the driver?
-#  - onejvm:  cold, one test JVM at a time (forkCount=1): do the two JVMs compete?
-# Every arm logs GC pauses, safepoints, class loading and JIT compilations per test JVM
-# (reduced to 10 ms buckets by .github/diag/jvmlog_bucket.py), plus the 10 ms system sampler with
-# per-JVM JIT/GC/VM thread CPU (.github/diag/sysmon.py) and the slot-offer logs.
-name: "Diag cold start"
+# Does the JVM warm-up alone keep the second TaskManager inside the 50 ms window under load?
+# The early-start resubmit is OFF (DIAG_RESUBMIT=0: an early start is only logged, so the test
+# fails as before the fix) and the in-JVM sampler is ON (DIAG_SAMPLER=1) in every arm. Every
+# runner alternates four arms on the same machine, 40 iterations of both ITCases (10 per arm):
+#  - cold-hogs:    no warm-up, 6 background CPU hogs (yes > /dev/null) during the iteration
+#  - warmup-hogs:  warm-up extension, the same 6 CPU hogs
+#  - cold:         no warm-up, no hogs (sampler only)
+#  - warmup:       warm-up extension, no hogs (sampler only)
+# The cooldown-race fix stays on. Logging is the same as the cold-start run: slot-offer logs,
+# GC/safepoint/class-load/JIT buckets per test JVM and the 10 ms system sampler.
+name: "Diag warm-up under stress"
 on:
   push:
-    branches: [diag-coldstart]
+    branches: [diag-warmup-stress]
 permissions: read-all
 jobs:
   repeat:
@@ -77,32 +77,34 @@ jobs:
           nohup python3 .github/diag/sysmon.py diag/sysmon.csv > diag/sysmon.out 2>&1 &
           echo $! > diag/sysmon.pid
           sleep 2; grep -c '^S' diag/sysmon.csv
-      - name: Run both rescale ITCases 40 times, rotating 5 arms
+      - name: Run both rescale ITCases 40 times, rotating 4 arms
         run: |
           set +e
           : > diag/results.txt
           events='RESDIAG|RETRY:|Warmed up the JVM|Starting allocation of slot|Receive slot request|Establish JobManager connection|Offer reserved slots|slot offers from TaskExecutor|Transitioning from|resources are met|Transition from state|Registering TaskManager'
-          arms=(cold warmup pause lowjit onejvm)
+          arms=(cold-hogs warmup-hogs cold warmup)
           for i in $(seq 1 40); do
-            arm=${arms[$(( (i - 1 + ${{ matrix.shard }}) % 5 ))]}
+            arm=${arms[$(( (i - 1 + ${{ matrix.shard }}) % 4 ))]}
             warm=off; forks=2; extra=""
             case $arm in
-              warmup) warm=on ;;
-              pause) warm=pause ;;
-              lowjit) extra="-XX:TieredStopAtLevel=1" ;;
-              onejvm) forks=1 ;;
+              warmup*) warm=on ;;
+            esac
+            hogs=()
+            case $arm in
+              *-hogs) for k in 1 2 3 4 5 6; do yes > /dev/null & hogs+=($!); done ;;
             esac
             rm -rf flink-runtime/target/surefire-reports
             mkdir -p diag/logs-$i diag/jvm-$i
             xlog="-Xlog:gc*=info,safepoint=info,class+load=info,jit+compilation=debug:file=$PWD/diag/jvm-$i/jvm-%p.log:timemillis,pid,tags:filecount=0"
             s=$(date +%s%3N)
-            DIAG_WARMUP=$warm LOG4J_CONFIGURATION_FILE="$PWD/.github/diag/log4j2-diag.properties" RESDIAG_LOG_DIR="$PWD/diag/logs-$i" \
-              $MVN -B -pl flink-runtime -Djdk17 -Pjava17-target test \
+            DIAG_RESUBMIT=0 DIAG_SAMPLER=1 DIAG_WARMUP=$warm LOG4J_CONFIGURATION_FILE="$PWD/.github/diag/log4j2-diag.properties" RESDIAG_LOG_DIR="$PWD/diag/logs-$i" \
+              timeout -k 30 900 $MVN -B -pl flink-runtime -Djdk17 -Pjava17-target test \
               -Dtest='RescaleTimelineITCase,RescaleTimelineHistoryEnabledITCase' -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false \
               -Dflink.forkCountUnitTest=$forks -Dflink.XmxUnitTest=1536m -Dflink.reuseForks=false -Dpekko.rpc.force-invocation-serialization \
               "-Ddiag.jvmArgs=$xlog $extra" \
               -Dcheckstyle.skip -Drat.skip -Dspotless.check.skip=true > diag/iter-$i.log 2>&1
             rc=$?
+            [ ${#hogs[@]} -gt 0 ] && kill "${hogs[@]}" 2>/dev/null
             echo "iter $i arm=$arm rc=$rc startMs=$s endMs=$(date +%s%3N)" | tee -a diag/results.txt
             for f in diag/logs-$i/*.log; do grep -E "$events" "$f" | gzip > "$f.events.gz"; rm -f "$f"; done
             python3 .github/diag/jvmlog_bucket.py diag/jvm-$i/buckets.csv diag/jvm-$i/jvm-*.log && rm -f diag/jvm-$i/jvm-*.log

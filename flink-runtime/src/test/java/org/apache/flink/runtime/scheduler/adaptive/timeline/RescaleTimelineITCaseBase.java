@@ -79,6 +79,12 @@ abstract class RescaleTimelineITCaseBase {
 
     private final Set<JobID> jobsWithCheckedInitialSchedule = new HashSet<>();
 
+    // DO NOT MERGE: FLINK-40789 diagnostics. DIAG_RESUBMIT=0 logs an early start instead of
+    // resubmitting the job; DIAG_SAMPLER=1 runs the in-JVM sampler for each cluster.
+    private static final boolean DIAG_RESUBMIT = !"0".equals(System.getenv("DIAG_RESUBMIT"));
+
+    private DiagSampler diagSampler;
+
     /** A test scenario that is run on the current cluster, see {@link #runRetryingCooldownRace}. */
     @FunctionalInterface
     protected interface Scenario {
@@ -115,10 +121,20 @@ abstract class RescaleTimelineITCaseBase {
                                 .setNumberTaskManagers(NUMBER_TASK_MANAGERS)
                                 .build());
         miniClusterResource.before();
+        stopDiagSampler();
+        diagSampler = DiagSampler.startIfEnabled(miniClusterResource.getMiniCluster());
+    }
+
+    private void stopDiagSampler() {
+        if (diagSampler != null) {
+            diagSampler.stop();
+            diagSampler = null;
+        }
     }
 
     @AfterEach
     void tearDown() {
+        stopDiagSampler();
         if (miniClusterResource != null) {
             miniClusterResource.after();
         }
@@ -155,6 +171,10 @@ abstract class RescaleTimelineITCaseBase {
             }
             final Optional<Rescale> earlyInitialSchedule =
                     findEarlyInitialSchedule(jobGraph, jobVertexId, targetParallelism);
+            if (earlyInitialSchedule.isPresent() && !DIAG_RESUBMIT) {
+                LOG.warn("RESDIAG early start, resubmit off: {}", earlyInitialSchedule.get());
+                return;
+            }
             if (!earlyInitialSchedule.isPresent() || attempt == MAX_RACE_ATTEMPTS) {
                 return;
             }
