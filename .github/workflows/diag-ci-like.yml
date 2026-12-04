@@ -1,0 +1,134 @@
+# Throwaway diagnostic workflow for FLINK-40789 (fork only, do not upstream).
+# Runs the rescale timeline ITCases the way Flink's CI runs them on a Microsoft-hosted agent:
+# JDK 17.0.7 (Temurin), 2 CPUs (the whole Maven run pinned to CPUs 0-1), two ITCase JVMs at a time,
+# a fresh JVM per class, -Xms256m -Xmx1536m, everything logged at INFO like tools/ci/log4j.properties,
+# no warm-up, no early-start resubmit, no in-JVM sampler and no CPU hogs.
+# Arms:
+#   pair  - only the two rescale timeline ITCases, side by side in two JVMs, 8 times per runner
+#   suite - all ITCases of flink-runtime (the rescale ones run next to whatever CI would run), 3 times
+# Recorded: full GC + safepoint logs (gc*, incl. gc+cpu and gc+phases), 10 ms JVM buckets, a JFR of
+# each rescale JVM, the Flink logs of the rescale JVMs, the start/end of every test and the system
+# sampler.
+name: "Diag CI-like: JDK 17.0.7, 2 CPUs, GC logs and JFR"
+on:
+  push:
+    branches: [diag-ci-like]
+permissions: read-all
+jobs:
+  run:
+    name: "${{ matrix.arm }} ${{ matrix.shard }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      # repo.maven.apache.org answers 429 (and sometimes 404) to some runners, so the wrapper and
+      # the dependencies come from Google's Central mirror
+      MVNW_REPOURL: https://maven-central.storage-download.googleapis.com/maven2
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [pair, suite]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17.0.7+7
+          cache: maven
+      - name: Use Google's Maven Central mirror
+        run: |
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<EOF
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <url>${MVNW_REPOURL}/</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+      - name: Runner information
+        run: |
+          mkdir -p diag
+          sudo sysctl -w kernel.sched_schedstats=1 || true
+          bash .github/diag/runner-info.sh | tee diag/runner-info.txt
+          { echo "== java"; java -version 2>&1; } | tee -a diag/runner-info.txt
+      - name: Build flink-runtime
+        run: |
+          MVN=./mvnw
+          if ! ./mvnw -B -q -v > /dev/null 2>&1; then
+            rm -f .mvn/wrapper/maven-wrapper.jar
+            sleep 10
+            if ! ./mvnw -B -q -v > /dev/null 2>&1; then
+              echo "maven wrapper unusable on this runner, installing Maven 3.9.16 directly"
+              sum=$(sed -n 's/^distributionSha256Sum=//p' .mvn/wrapper/maven-wrapper.properties)
+              curl -fsSL --retry 5 --retry-all-errors -o /tmp/maven.zip "$MVNW_REPOURL/org/apache/maven/apache-maven/3.9.16/apache-maven-3.9.16-bin.zip"
+              echo "$sum  /tmp/maven.zip" | sha256sum -c -
+              unzip -q /tmp/maven.zip -d /tmp
+              MVN=/tmp/apache-maven-3.9.16/bin/mvn
+            fi
+          fi
+          echo "MVN=$MVN" >> "$GITHUB_ENV"
+          $MVN -B install -DskipTests -Dfast -Pskip-webui-build -Djdk17 -Pjava17-target -pl flink-runtime -am -T1C
+          $MVN -B test-compile -Dfast -Djdk17 -Pjava17-target -pl flink-runtime -Dcheckstyle.skip -Drat.skip -Dspotless.check.skip=true
+      - name: Start system sampler
+        run: |
+          nohup python3 .github/diag/sysmon.py diag/sysmon.csv > diag/sysmon.out 2>&1 &
+          echo $! > diag/sysmon.pid
+          sleep 2; grep -c '^S' diag/sysmon.csv
+      - name: Run on 2 CPUs
+        run: |
+          set +e
+          : > diag/results.txt
+          arm=${{ matrix.arm }}
+          if [ "$arm" = pair ]; then n=8; else n=3; fi
+          for i in $(seq 1 $n); do
+            raw=$PWD/diag/raw
+            rm -rf "$raw" flink-runtime/target/surefire-reports
+            mkdir -p "$raw/logs" "$raw/gc" "$raw/jfr"
+            xlog="-Xlog:gc*=info,safepoint=info,class+load=info,jit+compilation=debug:file=$raw/gc/jvm-%p.log:timemillis,pid,tags:filecount=0"
+            common=(-B -pl flink-runtime -Djdk17 -Pjava17-target -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false
+              -Dmaven.test.failure.ignore=true -Dpekko.rpc.force-invocation-serialization -Dflink.tests.check-segment-multiple-free
+              "-Ddiag.jvmArgs=$xlog" -Dcheckstyle.skip -Drat.skip -Dspotless.check.skip=true -Djapicmp.skip)
+            if [ "$arm" = pair ]; then
+              goal=(test -Dtest='RescaleTimelineITCase,RescaleTimelineHistoryEnabledITCase'
+                -Dflink.forkCountUnitTest=2 -Dflink.XmxUnitTest=1536m -Dflink.reuseForks=false)
+            else
+              goal=(surefire:test@integration-tests)
+            fi
+            s=$(date +%s%3N)
+            DIAG_RESUBMIT=0 DIAG_WARMUP=off DIAG_JFR_DIR="$raw/jfr" \
+              LOG4J_CONFIGURATION_FILE="$PWD/.github/diag/log4j2-cilike.properties" RESDIAG_LOG_DIR="$raw/logs" \
+              timeout -k 60 2700 taskset -c 0,1 $MVN "${common[@]}" "${goal[@]}" > diag/iter-$i.log 2>&1
+            rc=$?
+            echo "iter $i arm=$arm rc=$rc startMs=$s endMs=$(date +%s%3N)" | tee -a diag/results.txt
+            mkdir -p diag/reports-$i
+            cp flink-runtime/target/surefire-reports/*RescaleTimeline*.txt diag/reports-$i/ 2>/dev/null
+            grep -h "Tests run:" diag/reports-$i/*.txt | tee -a diag/results.txt
+            grep -l -E "<<< (FAILURE|ERROR)!" flink-runtime/target/surefire-reports/*.txt 2>/dev/null \
+              | xargs -r grep -h -E "^\S+ -- Time elapsed.*<<< (FAILURE|ERROR)!" > diag/failed-tests-$i.txt
+            grep -h "Tests run:.*Fail" diag/iter-$i.log | grep -v " in org" | tail -1 > diag/totals-$i.txt
+            bash .github/diag/cilike_collect.sh $i "$raw" diag | tee -a diag/results.txt
+            tail -200 diag/iter-$i.log > diag/iter-$i.tail.log; gzip -f diag/iter-$i.log
+            df -h / | tail -1
+          done
+          exit 0
+      - name: Stop system sampler
+        if: always()
+        run: |
+          kill -TERM "$(cat diag/sysmon.pid)" 2>/dev/null; sleep 2
+          gzip -f diag/sysmon.csv || true
+          du -sh diag
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### ${{ matrix.arm }} ${{ matrix.shard }}: $(grep -m1 'Model name' diag/runner-info.txt | sed 's/.*: *//')"; echo '```'; cat diag/results.txt; cat diag/failed-tests-*.txt 2>/dev/null | head -20; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diag-cilike-${{ matrix.arm }}-${{ matrix.shard }}
+          path: diag/

@@ -61,7 +61,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Shared fixture and helpers for the {@link RescaleTimeline} integration tests, reused by {@link
  * RescaleTimelineITCase} and {@link RescaleTimelineHistoryEnabledITCase}.
  */
-@ExtendWith(RescaleTimelineWarmUpExtension.class)
+@ExtendWith({RescaleTimelineWarmUpExtension.class, DiagJfrExtension.class})
 abstract class RescaleTimelineITCaseBase {
 
     protected static final int NUMBER_SLOTS_PER_TASK_MANAGER = 2;
