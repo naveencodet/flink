@@ -42,6 +42,7 @@ import org.apache.flink.runtime.testutils.MiniClusterResourceConfiguration;
 import org.apache.flink.streaming.util.RestartStrategyUtils;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -60,6 +61,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Shared fixture and helpers for the {@link RescaleTimeline} integration tests, reused by {@link
  * RescaleTimelineITCase} and {@link RescaleTimelineHistoryEnabledITCase}.
  */
+@ExtendWith(RescaleTimelineWarmUpExtension.class)
 abstract class RescaleTimelineITCaseBase {
 
     protected static final int NUMBER_SLOTS_PER_TASK_MANAGER = 2;
