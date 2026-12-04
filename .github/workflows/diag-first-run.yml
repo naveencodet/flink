@@ -1,24 +1,19 @@
 # Throwaway diagnostic workflow for FLINK-40789 (fork only, do not upstream).
-# Does the JVM warm-up alone keep the second TaskManager inside the 50 ms window under load?
-# The early-start resubmit is OFF (DIAG_RESUBMIT=0: an early start is only logged, so the test
-# fails as before the fix) and the in-JVM sampler is ON (DIAG_SAMPLER=1) in every arm. Every
-# runner alternates four arms on the same machine, 40 iterations of both ITCases (10 per arm):
-#  - cold-hogs:    no warm-up, 6 background CPU hogs (yes > /dev/null) during the iteration
-#  - warmup-hogs:  warm-up extension, the same 6 CPU hogs
-#  - cold:         no warm-up, no hogs (sampler only)
-#  - warmup:       warm-up extension, no hogs (sampler only)
-# The cooldown-race fix stays on. Logging is the same as the cold-start run: slot-offer logs,
-# GC/safepoint/class-load/JIT buckets per test JVM and the 10 ms system sampler.
-name: "Diag warm-up under stress"
+# Does the JVM warm-up save the FIRST run on a fresh machine under CPU load? Every runner runs both
+# rescale timeline ITCases exactly once, as a real CI build does, with 6 background CPU hogs
+# (yes > /dev/null) during the test run. Odd shards run with the warm-up extension, even shards
+# without it, so 100 runners give 50 first runs per setup. The early-start resubmit is OFF
+# (DIAG_RESUBMIT=0: an early start fails its test) and the in-JVM sampler is ON.
+name: "Diag first run under load"
 on:
   push:
-    branches: [diag-warmup-stress]
+    branches: [diag-first-run]
 permissions: read-all
 jobs:
   repeat:
     name: "repeat ${{ matrix.shard }}"
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 60
     env:
       # repo.maven.apache.org answers 429 (and sometimes 404) to some runners, so the wrapper and
       # the dependencies come from Google's Central mirror
@@ -26,8 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # shards 1-20 ran in the previous run of this commit's parent; these add 40 more runners
-        shard: [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -78,14 +72,14 @@ jobs:
           nohup python3 .github/diag/sysmon.py diag/sysmon.csv > diag/sysmon.out 2>&1 &
           echo $! > diag/sysmon.pid
           sleep 2; grep -c '^S' diag/sysmon.csv
-      - name: Run both rescale ITCases 40 times, rotating 4 arms
+      - name: Run both rescale ITCases once
         run: |
           set +e
           : > diag/results.txt
           events='RESDIAG|RETRY:|Warmed up the JVM|Starting allocation of slot|Receive slot request|Establish JobManager connection|Offer reserved slots|slot offers from TaskExecutor|Transitioning from|resources are met|Transition from state|Registering TaskManager'
-          arms=(cold-hogs warmup-hogs cold warmup)
-          for i in $(seq 1 40); do
-            arm=${arms[$(( (i - 1 + ${{ matrix.shard }}) % 4 ))]}
+          arms=(cold-hogs warmup-hogs)
+          for i in 1; do
+            arm=${arms[$(( ${{ matrix.shard }} % 2 ))]}
             warm=off; forks=2; extra=""
             case $arm in
               warmup*) warm=on ;;
