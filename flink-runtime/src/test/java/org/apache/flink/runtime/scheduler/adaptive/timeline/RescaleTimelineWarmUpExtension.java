@@ -25,8 +25,8 @@ import java.time.Duration;
 
 /**
  * Runs {@link MiniClusterWarmUp} once per test run, before the first test class that uses this
- * extension. The result is kept in the root extension context's store, so further test classes
- * in the same JVM reuse it instead of warming up again.
+ * extension. The result is kept in the root extension context's store, so further test classes in
+ * the same JVM reuse it instead of warming up again.
  */
 class RescaleTimelineWarmUpExtension implements BeforeAllCallback {
 
@@ -48,7 +48,10 @@ class RescaleTimelineWarmUpExtension implements BeforeAllCallback {
         final org.slf4j.Logger log =
                 org.slf4j.LoggerFactory.getLogger(RescaleTimelineWarmUpExtension.class);
         final long start = System.currentTimeMillis();
-        log.info("RESDIAG warm-up mode={} start", mode);
+        log.info(
+                "RESDIAG warm-up mode={} start forceRpcInvocationSerialization={}",
+                mode,
+                System.getProperties().containsKey("pekko.rpc.force-invocation-serialization"));
         try {
             final Duration took;
             if ("off".equals(mode)) {

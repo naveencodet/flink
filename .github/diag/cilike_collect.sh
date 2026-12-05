@@ -24,6 +24,9 @@ for p in $pids; do
   gzip -f "$out/logs-$i/rescale-$p.log"
   if [ -f "$raw/gc/jvm-$p.log" ]; then
     grep -E '\]\[(gc|safepoint)' "$raw/gc/jvm-$p.log" | gzip > "$out/gc-$i/jvm-$p.gc.log.gz"
+    # JIT compilations of Java serialization code (the RPC path when invocations are serialized)
+    grep -E '\]\[jit,compilation' "$raw/gc/jvm-$p.log" | grep -E 'java\.io\.(Object|ClassCache|SerialCallbackContext)|java\.io\.Bits' \
+      | gzip > "$out/gc-$i/jvm-$p.jit-ser.log.gz"
   fi
 done
 gc_logs=$(for p in $pids; do [ -f "$raw/gc/jvm-$p.log" ] && echo "$raw/gc/jvm-$p.log"; done)
