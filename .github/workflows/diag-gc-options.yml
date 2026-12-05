@@ -3,13 +3,14 @@
 # the two hyperthreads of ONE physical core, JDK 17.0.7, the two rescale timeline ITCases side by
 # side in two fresh JVMs, -Xms256m -Xmx1536m, -Dpekko.rpc.force-invocation-serialization as in CI,
 # INFO logging, no warm-up, no early-start resubmit, no JFR, no CPU hogs.
-# Arms: ci (no change) and gc (System.gc() as the last step before each test submits its job, so the
-# young generation starts the scheduling window empty; CI's RPC serialization kept on).
+# Arms: ci (no change), gc (System.gc() as the last step before each test submits its job), heap512
+# (-Xms512m instead of -Xms256m) and zgc (ZGC instead of G1). CI's RPC serialization kept on in all.
+# The JVM flags come after the base argLine (-XX:+UseG1GC -Xms256m), so they win.
 # 40 runners x 20 iterations per arm.
-name: "Diag GC before submit: CI vs System.gc() before submission, one physical core"
+name: "Diag GC options: CI vs System.gc() vs 512 MB heap vs ZGC, one physical core"
 on:
   push:
-    branches: [diag-gc-submit]
+    branches: [diag-gc-options]
 permissions: read-all
 jobs:
   run:
@@ -23,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arm: [ci, gc]
+        arm: [ci, gc, heap512, zgc]
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]
     steps:
       - uses: actions/checkout@v7
@@ -87,10 +88,13 @@ jobs:
           override=0
           slotwait=0
           gcsubmit=0; [ "$arm" = gc ] && gcsubmit=1
+          extra=""
+          [ "$arm" = heap512 ] && extra="-Xms512m"
+          [ "$arm" = zgc ] && extra="-XX:-UseG1GC -XX:+UseZGC"
           # the two hyperthreads of one physical core, like the 2 vCPUs of a Microsoft-hosted agent
           cpus=$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list)
           case "$cpus" in *,*|*-*) ;; *) cpus=0,1 ;; esac
-          echo "arm=$arm override=$override slotwait=$slotwait gcsubmit=$gcsubmit cpus=$cpus" | tee -a diag/results.txt
+          echo "arm=$arm override=$override slotwait=$slotwait gcsubmit=$gcsubmit extra=$extra cpus=$cpus" | tee -a diag/results.txt
           for i in $(seq 1 $n); do
             raw=$PWD/diag/raw
             rm -rf "$raw" flink-runtime/target/surefire-reports
@@ -98,7 +102,7 @@ jobs:
             xlog="-Xlog:gc*=info,safepoint=info,class+load=info,jit+compilation=debug:file=$raw/gc/jvm-%p.log:timemillis,pid,tags:filecount=0"
             common=(-B -pl flink-runtime -Djdk17 -Pjava17-target -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false
               -Dmaven.test.failure.ignore=true -Dpekko.rpc.force-invocation-serialization -Dflink.tests.check-segment-multiple-free
-              "-Ddiag.jvmArgs=$xlog" -Dcheckstyle.skip -Drat.skip -Dspotless.check.skip=true -Djapicmp.skip)
+              "-Ddiag.jvmArgs=$xlog $extra" -Dcheckstyle.skip -Drat.skip -Dspotless.check.skip=true -Djapicmp.skip)
             goal=(test -Dtest='RescaleTimelineITCase,RescaleTimelineHistoryEnabledITCase'
               -Dflink.forkCountUnitTest=2 -Dflink.XmxUnitTest=1536m -Dflink.reuseForks=false)
             s=$(date +%s%3N)
@@ -118,6 +122,7 @@ jobs:
             echo "effective in test clusters: $(gzip -dc diag/logs-$i/*.events.gz 2>/dev/null | grep -o 'serialization effective=[a-z]* override=[a-z]*' | sort | uniq -c | xargs)" | tee -a diag/results.txt
             echo "slot waits: $(gzip -dc diag/logs-$i/*.events.gz 2>/dev/null | grep -c 'RESDIAG slot wait took')" | tee -a diag/results.txt
             echo "gc before submit: $(gzip -dc diag/logs-$i/*.events.gz 2>/dev/null | grep -c 'RESDIAG gc before submit took')" | tee -a diag/results.txt
+            echo "gc in rescale JVMs: $(for f in diag/gc-$i/jvm-*.gc.log.gz; do gzip -dc "$f" | grep -m3 -o -E 'Using [A-Za-z0-9 ]+Collector|Using G1|Initial Capacity: [0-9]+M'; done | sort | uniq -c | xargs)" | tee -a diag/results.txt
             tail -200 diag/iter-$i.log > diag/iter-$i.tail.log; gzip -f diag/iter-$i.log
             df -h / | tail -1
           done
@@ -135,5 +140,5 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: diag-gc-${{ matrix.arm }}-${{ matrix.shard }}
+          name: diag-opt-${{ matrix.arm }}-${{ matrix.shard }}
           path: diag/
