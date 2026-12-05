@@ -88,6 +88,10 @@ abstract class RescaleTimelineITCaseBase {
     // invocation serialization for the test clusters, whatever the system property says.
     private static final boolean DIAG_RPC_OVERRIDE = "1".equals(System.getenv("DIAG_RPC_OVERRIDE"));
 
+    // DO NOT MERGE: FLINK-40789 diagnostics. DIAG_SLOT_WAIT=1 waits until all TaskManagers have
+    // registered their slots at the ResourceManager before a test submits its job.
+    private static final boolean DIAG_SLOT_WAIT = "1".equals(System.getenv("DIAG_SLOT_WAIT"));
+
     private DiagSampler diagSampler;
 
     /** A test scenario that is run on the current cluster, see {@link #runRetryingCooldownRace}. */
@@ -133,6 +137,15 @@ abstract class RescaleTimelineITCaseBase {
                 "RESDIAG rpc invocation serialization effective={} override={}",
                 RpcOptions.isForceRpcInvocationSerializationEnabled(configuration),
                 DIAG_RPC_OVERRIDE);
+        if (DIAG_SLOT_WAIT) {
+            final MiniCluster cluster = miniClusterResource.getMiniCluster();
+            final long waitStart = System.currentTimeMillis();
+            CommonTestUtils.waitUntilCondition(
+                    () ->
+                            cluster.getResourceOverview().get().getNumberRegisteredSlots()
+                                    == NUMBER_TASK_MANAGERS * NUMBER_SLOTS_PER_TASK_MANAGER);
+            LOG.info("RESDIAG slot wait took {} ms", System.currentTimeMillis() - waitStart);
+        }
         stopDiagSampler();
         diagSampler = DiagSampler.startIfEnabled(miniClusterResource.getMiniCluster());
     }
