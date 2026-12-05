@@ -1,15 +1,15 @@
 # Throwaway diagnostic workflow for FLINK-40789 (fork only, do not upstream).
-# A/B of -Dpekko.rpc.force-invocation-serialization (set by tools/ci/test_controller.sh in Flink's CI),
-# under the same CI-like conditions as the diag-ci-like run: JDK 17.0.7, the whole Maven run pinned
-# to 2 CPUs, the two rescale timeline ITCases side by side in two fresh JVMs, -Xms256m -Xmx1536m,
-# everything logged at INFO, no warm-up, no early-start resubmit, no JFR, no CPU hogs.
-# Arms: ser-on (the flag set, as in CI) and ser-off (the flag not set). 20 runners x 20 iterations each.
-# Recorded: GC + safepoint logs, the JIT compilations of java.io serialization code, 10 ms JVM
-# buckets, the Flink logs of the rescale JVMs and the system sampler.
-name: "Diag A/B: RPC invocation serialization on vs off"
+# A/B of turning off the forced RPC invocation serialization inside the rescale timeline ITCases
+# (RpcOptions.FORCE_RPC_INVOCATION_SERIALIZATION=false in the test cluster's configuration), while
+# the JVM still gets -Dpekko.rpc.force-invocation-serialization exactly as in Flink's CI.
+# Arms: ci (no override) and override (DIAG_RPC_OVERRIDE=1). Same CI-like conditions as the
+# diag-ser-ab run: JDK 17.0.7, the whole Maven run pinned to vCPUs 0-1, the two rescale ITCases side
+# by side in two fresh JVMs, -Xms256m -Xmx1536m, INFO logging, no warm-up, no early-start resubmit,
+# no JFR, no CPU hogs. 20 runners x 20 iterations each.
+name: "Diag A/B: per-test override of the RPC invocation serialization"
 on:
   push:
-    branches: [diag-ser-ab]
+    branches: [diag-rpc-override]
 permissions: read-all
 jobs:
   run:
@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arm: [ser-on, ser-off]
+        arm: [ci, override]
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     steps:
       - uses: actions/checkout@v7
@@ -54,6 +54,7 @@ jobs:
           sudo sysctl -w kernel.sched_schedstats=1 || true
           bash .github/diag/runner-info.sh | tee diag/runner-info.txt
           { echo "== java"; java -version 2>&1; } | tee -a diag/runner-info.txt
+          { echo "== cpu topology"; lscpu -e; } | tee -a diag/runner-info.txt
       - name: Build flink-runtime
         run: |
           MVN=./mvnw
@@ -83,19 +84,19 @@ jobs:
           : > diag/results.txt
           arm=${{ matrix.arm }}
           n=20
-          ser=(); [ "$arm" = ser-on ] && ser=(-Dpekko.rpc.force-invocation-serialization)
+          override=0; [ "$arm" = override ] && override=1
           for i in $(seq 1 $n); do
             raw=$PWD/diag/raw
             rm -rf "$raw" flink-runtime/target/surefire-reports
             mkdir -p "$raw/logs" "$raw/gc" "$raw/jfr"
             xlog="-Xlog:gc*=info,safepoint=info,class+load=info,jit+compilation=debug:file=$raw/gc/jvm-%p.log:timemillis,pid,tags:filecount=0"
             common=(-B -pl flink-runtime -Djdk17 -Pjava17-target -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false
-              -Dmaven.test.failure.ignore=true "${ser[@]}" -Dflink.tests.check-segment-multiple-free
+              -Dmaven.test.failure.ignore=true -Dpekko.rpc.force-invocation-serialization -Dflink.tests.check-segment-multiple-free
               "-Ddiag.jvmArgs=$xlog" -Dcheckstyle.skip -Drat.skip -Dspotless.check.skip=true -Djapicmp.skip)
             goal=(test -Dtest='RescaleTimelineITCase,RescaleTimelineHistoryEnabledITCase'
               -Dflink.forkCountUnitTest=2 -Dflink.XmxUnitTest=1536m -Dflink.reuseForks=false)
             s=$(date +%s%3N)
-            DIAG_RESUBMIT=0 DIAG_WARMUP=off \
+            DIAG_RESUBMIT=0 DIAG_WARMUP=off DIAG_RPC_OVERRIDE=$override \
               LOG4J_CONFIGURATION_FILE="$PWD/.github/diag/log4j2-cilike.properties" RESDIAG_LOG_DIR="$raw/logs" \
               timeout -k 60 900 taskset -c 0,1 $MVN "${common[@]}" "${goal[@]}" > diag/iter-$i.log 2>&1
             rc=$?
@@ -108,6 +109,7 @@ jobs:
             grep -h "Tests run:.*Fail" diag/iter-$i.log | grep -v " in org" | tail -1 > diag/totals-$i.txt
             bash .github/diag/cilike_collect.sh $i "$raw" diag | tee -a diag/results.txt
             echo "flag in rescale JVMs: $(gzip -dc diag/logs-$i/*.events.gz 2>/dev/null | grep -o 'forceRpcInvocationSerialization=[a-z]*' | sort | uniq -c | xargs)" | tee -a diag/results.txt
+            echo "effective in test clusters: $(gzip -dc diag/logs-$i/*.events.gz 2>/dev/null | grep -o 'serialization effective=[a-z]* override=[a-z]*' | sort | uniq -c | xargs)" | tee -a diag/results.txt
             tail -200 diag/iter-$i.log > diag/iter-$i.tail.log; gzip -f diag/iter-$i.log
             df -h / | tail -1
           done
@@ -125,5 +127,5 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: diag-serab-${{ matrix.arm }}-${{ matrix.shard }}
+          name: diag-override-${{ matrix.arm }}-${{ matrix.shard }}
           path: diag/

@@ -22,6 +22,7 @@ import org.apache.flink.api.common.JobID;
 import org.apache.flink.api.common.JobStatus;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.JobManagerOptions;
+import org.apache.flink.configuration.RpcOptions;
 import org.apache.flink.runtime.execution.ExecutionState;
 import org.apache.flink.runtime.executiongraph.AccessExecutionJobVertex;
 import org.apache.flink.runtime.executiongraph.ArchivedExecutionGraph;
@@ -83,6 +84,10 @@ abstract class RescaleTimelineITCaseBase {
     // resubmitting the job; DIAG_SAMPLER=1 runs the in-JVM sampler for each cluster.
     private static final boolean DIAG_RESUBMIT = !"0".equals(System.getenv("DIAG_RESUBMIT"));
 
+    // DO NOT MERGE: FLINK-40789 diagnostics. DIAG_RPC_OVERRIDE=1 turns off the forced RPC
+    // invocation serialization for the test clusters, whatever the system property says.
+    private static final boolean DIAG_RPC_OVERRIDE = "1".equals(System.getenv("DIAG_RPC_OVERRIDE"));
+
     private DiagSampler diagSampler;
 
     /** A test scenario that is run on the current cluster, see {@link #runRetryingCooldownRace}. */
@@ -108,6 +113,9 @@ abstract class RescaleTimelineITCaseBase {
         configuration.set(
                 JobManagerOptions.SCHEDULER_SUBMISSION_RESOURCE_WAIT_TIMEOUT,
                 Duration.ofSeconds(2));
+        if (DIAG_RPC_OVERRIDE) {
+            configuration.set(RpcOptions.FORCE_RPC_INVOCATION_SERIALIZATION, false);
+        }
         return configuration;
     }
 
@@ -121,6 +129,10 @@ abstract class RescaleTimelineITCaseBase {
                                 .setNumberTaskManagers(NUMBER_TASK_MANAGERS)
                                 .build());
         miniClusterResource.before();
+        LOG.info(
+                "RESDIAG rpc invocation serialization effective={} override={}",
+                RpcOptions.isForceRpcInvocationSerializationEnabled(configuration),
+                DIAG_RPC_OVERRIDE);
         stopDiagSampler();
         diagSampler = DiagSampler.startIfEnabled(miniClusterResource.getMiniCluster());
     }
