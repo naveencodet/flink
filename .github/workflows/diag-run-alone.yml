@@ -1,15 +1,14 @@
 # Throwaway diagnostic workflow for FLINK-40789 (fork only, do not upstream).
-# A/B of -Dpekko.rpc.force-invocation-serialization (set by tools/ci/test_controller.sh in Flink's CI),
-# under the same CI-like conditions as the diag-ci-like run: JDK 17.0.7, the whole Maven run pinned
-# to 2 CPUs, the two rescale timeline ITCases side by side in two fresh JVMs, -Xms256m -Xmx1536m,
-# everything logged at INFO, no warm-up, no early-start resubmit, no JFR, no CPU hogs.
-# Arms: ser-on (the flag set, as in CI) and ser-off (the flag not set). 20 runners x 20 iterations each.
-# Recorded: GC + safepoint logs, the JIT compilations of java.io serialization code, 10 ms JVM
-# buckets, the Flink logs of the rescale JVMs and the system sampler.
-name: "Diag A/B: RPC invocation serialization on vs off"
+# A/B of running the two rescale timeline ITCases alone (one surefire fork, so the classes run one
+# after another and nothing else shares the CPUs) against side by side (two forks, as Flink's CI runs
+# ITCases). Both arms run under CI-like conditions modelled on the Microsoft-hosted agent: JDK 17.0.7,
+# the whole Maven run pinned to the two hyperthreads of ONE physical core, a fresh JVM per class,
+# -Xms256m -Xmx1536m, -Dpekko.rpc.force-invocation-serialization, INFO logging, no warm-up, no
+# early-start resubmit, no JFR, no CPU hogs. 20 runners x 20 iterations per arm.
+name: "Diag A/B: rescale ITCases alone (1 fork) vs side by side (2 forks)"
 on:
   push:
-    branches: [diag-ser-ab]
+    branches: [diag-run-alone]
 permissions: read-all
 jobs:
   run:
@@ -23,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arm: [ser-on, ser-off]
+        arm: [pair, alone]
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     steps:
       - uses: actions/checkout@v7
@@ -54,6 +53,7 @@ jobs:
           sudo sysctl -w kernel.sched_schedstats=1 || true
           bash .github/diag/runner-info.sh | tee diag/runner-info.txt
           { echo "== java"; java -version 2>&1; } | tee -a diag/runner-info.txt
+          { echo "== cpu topology"; lscpu -e; for c in /sys/devices/system/cpu/cpu[0-9]*; do echo "$(basename $c) core=$(cat $c/topology/core_id) siblings=$(cat $c/topology/thread_siblings_list)"; done; } | tee -a diag/runner-info.txt
       - name: Build flink-runtime
         run: |
           MVN=./mvnw
@@ -77,27 +77,32 @@ jobs:
           nohup python3 .github/diag/sysmon.py diag/sysmon.csv > diag/sysmon.out 2>&1 &
           echo $! > diag/sysmon.pid
           sleep 2; grep -c '^S' diag/sysmon.csv
-      - name: Run on 2 CPUs
+      - name: Run on one physical core
         run: |
           set +e
           : > diag/results.txt
           arm=${{ matrix.arm }}
           n=20
-          ser=(); [ "$arm" = ser-on ] && ser=(-Dpekko.rpc.force-invocation-serialization)
+          forks=2; [ "$arm" = alone ] && forks=1
+          # the two hyperthreads of one physical core, like the 2 vCPUs of a Microsoft-hosted agent
+          cpus=$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list)
+          # no SMT reported: fall back to two vCPUs
+          case "$cpus" in *,*|*-*) ;; *) cpus=0,1 ;; esac
+          echo "arm=$arm forks=$forks cpus=$cpus" | tee -a diag/results.txt
           for i in $(seq 1 $n); do
             raw=$PWD/diag/raw
             rm -rf "$raw" flink-runtime/target/surefire-reports
             mkdir -p "$raw/logs" "$raw/gc" "$raw/jfr"
             xlog="-Xlog:gc*=info,safepoint=info,class+load=info,jit+compilation=debug:file=$raw/gc/jvm-%p.log:timemillis,pid,tags:filecount=0"
             common=(-B -pl flink-runtime -Djdk17 -Pjava17-target -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false
-              -Dmaven.test.failure.ignore=true "${ser[@]}" -Dflink.tests.check-segment-multiple-free
+              -Dmaven.test.failure.ignore=true -Dpekko.rpc.force-invocation-serialization -Dflink.tests.check-segment-multiple-free
               "-Ddiag.jvmArgs=$xlog" -Dcheckstyle.skip -Drat.skip -Dspotless.check.skip=true -Djapicmp.skip)
             goal=(test -Dtest='RescaleTimelineITCase,RescaleTimelineHistoryEnabledITCase'
-              -Dflink.forkCountUnitTest=2 -Dflink.XmxUnitTest=1536m -Dflink.reuseForks=false)
+              -Dflink.forkCountUnitTest=$forks -Dflink.XmxUnitTest=1536m -Dflink.reuseForks=false)
             s=$(date +%s%3N)
             DIAG_RESUBMIT=0 DIAG_WARMUP=off \
               LOG4J_CONFIGURATION_FILE="$PWD/.github/diag/log4j2-cilike.properties" RESDIAG_LOG_DIR="$raw/logs" \
-              timeout -k 60 900 taskset -c 0,1 $MVN "${common[@]}" "${goal[@]}" > diag/iter-$i.log 2>&1
+              timeout -k 60 900 taskset -c "$cpus" $MVN "${common[@]}" "${goal[@]}" > diag/iter-$i.log 2>&1
             rc=$?
             echo "iter $i arm=$arm rc=$rc startMs=$s endMs=$(date +%s%3N)" | tee -a diag/results.txt
             mkdir -p diag/reports-$i
@@ -125,5 +130,5 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: diag-serab-${{ matrix.arm }}-${{ matrix.shard }}
+          name: diag-alone-${{ matrix.arm }}-${{ matrix.shard }}
           path: diag/
