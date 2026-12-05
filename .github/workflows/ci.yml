@@ -22,6 +22,7 @@ on:
   push:
     branches-ignore:
       - 'diag-confirm'
+      - 'diag-wait-alone'
     paths-ignore:
       - 'docs/**'
       - '.idea/**'
