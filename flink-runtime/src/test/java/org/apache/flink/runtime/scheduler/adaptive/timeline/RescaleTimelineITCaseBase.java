@@ -92,6 +92,11 @@ abstract class RescaleTimelineITCaseBase {
     // registered their slots at the ResourceManager before a test submits its job.
     private static final boolean DIAG_SLOT_WAIT = "1".equals(System.getenv("DIAG_SLOT_WAIT"));
 
+    // DO NOT MERGE: FLINK-40789 diagnostics. DIAG_GC_BEFORE_SUBMIT=1 runs a GC as the last step
+    // before a test submits its job, so the young generation starts the scheduling window empty.
+    private static final boolean DIAG_GC_BEFORE_SUBMIT =
+            "1".equals(System.getenv("DIAG_GC_BEFORE_SUBMIT"));
+
     private DiagSampler diagSampler;
 
     /** A test scenario that is run on the current cluster, see {@link #runRetryingCooldownRace}. */
@@ -145,6 +150,11 @@ abstract class RescaleTimelineITCaseBase {
                             cluster.getResourceOverview().get().getNumberRegisteredSlots()
                                     == NUMBER_TASK_MANAGERS * NUMBER_SLOTS_PER_TASK_MANAGER);
             LOG.info("RESDIAG slot wait took {} ms", System.currentTimeMillis() - waitStart);
+        }
+        if (DIAG_GC_BEFORE_SUBMIT) {
+            final long gcStart = System.currentTimeMillis();
+            System.gc();
+            LOG.info("RESDIAG gc before submit took {} ms", System.currentTimeMillis() - gcStart);
         }
         stopDiagSampler();
         diagSampler = DiagSampler.startIfEnabled(miniClusterResource.getMiniCluster());

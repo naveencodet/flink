@@ -23,6 +23,7 @@ on:
     branches-ignore:
       - 'diag-confirm'
       - 'diag-wait-alone'
+      - 'diag-gc-submit'
     paths-ignore:
       - 'docs/**'
       - '.idea/**'
