@@ -25,6 +25,7 @@ on:
       - 'diag-wait-alone'
       - 'diag-gc-submit'
       - 'diag-gc-options'
+      - 'diag-gc-zgc'
     paths-ignore:
       - 'docs/**'
       - '.idea/**'
