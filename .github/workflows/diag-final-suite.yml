@@ -1,0 +1,115 @@
+# Throwaway tracking workflow for FLINK-40789 (fork only, do not upstream).
+# The whole flink-runtime test suite (unit tests and ITCases, as CI's `mvn verify` runs them) with
+# only the System.gc() fix, 20 runs on the setup closest to a Microsoft-hosted agent: the whole Maven
+# run pinned to the two hyperthreads of ONE physical core, JDK 17.0.7, CI's test options (forced RPC
+# serialization included) and CI's fork counts. Flink logs at INFO as in CI (plus DEBUG for the
+# scheduler, slot pool and registrations) and GC logs for every test JVM; each job keeps the whole
+# suite's results and everything about the rescale timeline test JVMs.
+name: "Diag final: whole flink-runtime suite with the GC fix, one physical core"
+on:
+  push:
+    branches: [diag-final-suite]
+permissions: read-all
+jobs:
+  suite:
+    name: "run ${{ matrix.shard }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      # repo.maven.apache.org answers 429 (and sometimes 404) to some runners, so the wrapper and
+      # the dependencies come from Google's Central mirror
+      MVNW_REPOURL: https://maven-central.storage-download.googleapis.com/maven2
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17.0.7+7
+          cache: maven
+      - name: Use Google's Maven Central mirror
+        run: |
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<EOF
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <url>${MVNW_REPOURL}/</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+      - name: Runner information
+        run: |
+          mkdir -p diag
+          bash .github/diag/runner-info.sh | tee diag/runner-info.txt
+          { echo "== java"; java -version 2>&1; } | tee -a diag/runner-info.txt
+          { echo "== cpu topology"; lscpu -e; for c in /sys/devices/system/cpu/cpu[0-9]*; do echo "$(basename $c) core=$(cat $c/topology/core_id) siblings=$(cat $c/topology/thread_siblings_list)"; done; } | tee -a diag/runner-info.txt
+          df -h / | tail -1 | tee -a diag/runner-info.txt
+      - name: Build flink-runtime
+        run: |
+          MVN=./mvnw
+          if ! ./mvnw -B -q -v > /dev/null 2>&1; then
+            rm -f .mvn/wrapper/maven-wrapper.jar
+            sleep 10
+            if ! ./mvnw -B -q -v > /dev/null 2>&1; then
+              echo "maven wrapper unusable on this runner, installing Maven 3.9.16 directly"
+              sum=$(sed -n 's/^distributionSha256Sum=//p' .mvn/wrapper/maven-wrapper.properties)
+              curl -fsSL --retry 5 --retry-all-errors -o /tmp/maven.zip "$MVNW_REPOURL/org/apache/maven/apache-maven/3.9.16/apache-maven-3.9.16-bin.zip"
+              echo "$sum  /tmp/maven.zip" | sha256sum -c -
+              unzip -q /tmp/maven.zip -d /tmp
+              MVN=/tmp/apache-maven-3.9.16/bin/mvn
+            fi
+          fi
+          echo "MVN=$MVN" >> "$GITHUB_ENV"
+          $MVN -B install -DskipTests -Dfast -Pskip-webui-build -Djdk17 -Pjava17-target -pl flink-runtime -am -T1C
+      - name: Run the whole flink-runtime test suite on one physical core
+        run: |
+          set +e
+          # the two hyperthreads of one physical core, like the 2 vCPUs of a Microsoft-hosted agent
+          cpus=$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list)
+          case "$cpus" in *,*|*-*) ;; *) cpus=0,1 ;; esac
+          raw=$PWD/diag/raw
+          mkdir -p "$raw/logs" "$raw/gc"
+          xlog="-Xlog:gc*=info,safepoint=info:file=$raw/gc/jvm-%p.log:timemillis,pid,tags:filecount=0"
+          echo "arm=gcfix cpus=$cpus" | tee diag/results.txt
+          s=$(date +%s%3N)
+          LOG4J_CONFIGURATION_FILE="$PWD/.github/diag/log4j2-suite.properties" RESDIAG_LOG_DIR="$raw/logs" \
+            timeout -k 60 18600 taskset -c "$cpus" $MVN -B -pl flink-runtime -Djdk17 -Pjava17-target verify \
+            -Dmaven.test.failure.ignore=true -Dflink.tests.with-openssl -Dflink.tests.check-segment-multiple-free \
+            -Darchunit.freeze.store.default.allowStoreUpdate=false -Dpekko.rpc.force-invocation-serialization \
+            "-Ddiag.jvmArgs=$xlog" -Dcheckstyle.skip -Drat.skip -Dspotless.check.skip=true -Djapicmp.skip > diag/mvn.log 2>&1
+          rc=$?
+          echo "iter 1 arm=gcfix rc=$rc startMs=$s endMs=$(date +%s%3N)" | tee -a diag/results.txt
+          R=flink-runtime/target/surefire-reports
+          grep -h "Tests run:.*Fail" diag/mvn.log | grep -v " in org" | tail -2 | tee -a diag/results.txt
+          grep -h "Tests run: .* -- in " diag/mvn.log | sed 's/^\[[A-Z]*\] //' > diag/classes.txt
+          echo "test classes run: $(wc -l < diag/classes.txt)" | tee -a diag/results.txt
+          grep -l -E "<<< (FAILURE|ERROR)!" $R/*.txt 2>/dev/null | xargs -r grep -h -E "^\S+ -- Time elapsed.*<<< (FAILURE|ERROR)!" > diag/failed-tests-1.txt
+          echo "failed tests: $(wc -l < diag/failed-tests-1.txt)" | tee -a diag/results.txt
+          mkdir -p diag/reports-1 diag/failed-reports
+          cp $R/*RescaleTimeline*.txt diag/reports-1/ 2>/dev/null
+          grep -l -E "<<< (FAILURE|ERROR)!" $R/*.txt 2>/dev/null | xargs -r -I{} cp {} diag/failed-reports/
+          grep -h "Tests run:.*RescaleTimeline" diag/mvn.log | tee -a diag/results.txt
+          bash .github/diag/suite_collect.sh "$raw" diag | tee -a diag/results.txt
+          echo "raw logs: $(du -sh "$raw/logs" | cut -f1), GC logs: $(du -sh "$raw/gc" | cut -f1)" | tee -a diag/results.txt
+          df -h / | tail -1 | tee -a diag/results.txt
+          tail -300 diag/mvn.log > diag/mvn-tail.log; gzip -f diag/mvn.log
+          rm -rf "$raw"
+          exit 0
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### run ${{ matrix.shard }}: $(grep -m1 'Model name' diag/runner-info.txt | sed 's/.*: *//')"; echo '```'; cat diag/results.txt; head -40 diag/failed-tests-1.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diag-final-${{ matrix.shard }}
+          path: diag/
