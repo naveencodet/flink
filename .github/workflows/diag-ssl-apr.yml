@@ -1,0 +1,99 @@
+# Throwaway check for FLINK-40789 tracking (fork only, do not upstream): do flink-runtime's SSL tests
+# pass with -Dflink.tests.with-openssl on a bare GitHub runner once libapr1 is installed, as the E2E
+# job in template.flink-ci.yml does for netty-tcnative?
+name: "Diag SSL: netty-tcnative with and without libapr1"
+on:
+  push:
+    branches: [diag-ssl-apr]
+permissions: read-all
+jobs:
+  ssl:
+    name: "${{ matrix.apr }} libapr1"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      MVNW_REPOURL: https://maven-central.storage-download.googleapis.com/maven2
+    strategy:
+      fail-fast: false
+      matrix:
+        apr: [without, with]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17.0.7+7
+          cache: maven
+      - name: Use Google's Maven Central mirror
+        run: |
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<EOF2
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <url>${MVNW_REPOURL}/</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF2
+      - name: Native libraries before
+        run: |
+          mkdir -p diag
+          { echo "== os"; grep PRETTY_NAME /etc/os-release; echo "== packages"; dpkg -l | grep -E " (libapr1|libapr1t64|libssl3|libssl3t64|openssl) " || true; echo "== ldconfig"; ldconfig -p | grep -E "libapr-1|libssl\.so\.3|libcrypto\.so\.3" || echo "(none of libapr-1 / libssl.so.3 / libcrypto.so.3 in ldconfig)"; } | tee diag/libs-before.txt
+      - name: Install libapr1
+        if: matrix.apr == 'with'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y libapr1
+          { echo "== ldconfig after install"; ldconfig -p | grep -E "libapr-1|libssl\.so\.3|libcrypto\.so\.3"; } | tee diag/libs-after.txt
+      - name: Build flink-runtime
+        run: |
+          MVN=./mvnw
+          if ! ./mvnw -B -q -v > /dev/null 2>&1; then
+            rm -f .mvn/wrapper/maven-wrapper.jar
+            sleep 10
+            if ! ./mvnw -B -q -v > /dev/null 2>&1; then
+              sum=$(sed -n 's/^distributionSha256Sum=//p' .mvn/wrapper/maven-wrapper.properties)
+              curl -fsSL --retry 5 --retry-all-errors -o /tmp/maven.zip "$MVNW_REPOURL/org/apache/maven/apache-maven/3.9.16/apache-maven-3.9.16-bin.zip"
+              echo "$sum  /tmp/maven.zip" | sha256sum -c -
+              unzip -q /tmp/maven.zip -d /tmp
+              MVN=/tmp/apache-maven-3.9.16/bin/mvn
+            fi
+          fi
+          echo "MVN=$MVN" >> "$GITHUB_ENV"
+          $MVN -B install -DskipTests -Dfast -Pskip-webui-build -Djdk17 -Pjava17-target -pl flink-runtime -am -T1C
+      - name: Load netty-tcnative directly
+        run: |
+          tc=$(find ~/.m2/repository/org/apache/flink/flink-shaded-netty-tcnative-dynamic -name 'flink-shaded-netty-tcnative-dynamic-*.jar' ! -name '*sources*' | head -1)
+          nt=$(find ~/.m2/repository/org/apache/flink/flink-shaded-netty -name 'flink-shaded-netty-4*.jar' ! -name '*sources*' | head -1)
+          { echo "jars: $tc $nt"; mkdir -p /tmp/native && unzip -q -o "$tc" 'META-INF/native/*linux_x86_64.so' -d /tmp/native;
+            echo "== ldd of the shaded netty-tcnative library"; ldd /tmp/native/META-INF/native/*linux_x86_64.so;
+            echo "== OpenSsl from the shaded Netty"; java -cp "$tc:$nt" .github/diag/OpenSslCheck.java; } 2>&1 | tee diag/openssl-check.txt
+      - name: Run the SSL tests with -Dflink.tests.with-openssl
+        run: |
+          set +e
+          $MVN -B -pl flink-runtime -Djdk17 -Pjava17-target test \
+            -Dtest='SSLUtilsTest,NettyClientServerSslTest,BlobClientSslTest,JobSubmitHandlerTest,RestServerEndpointITCase,RestServerSSLAuthITCase,FileBufferReaderITCase' \
+            -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -Dmaven.test.failure.ignore=true -Dflink.tests.with-openssl \
+            -Dcheckstyle.skip -Drat.skip -Dspotless.check.skip=true -Djapicmp.skip > diag/mvn.log 2>&1
+          echo "rc=$?" | tee diag/results.txt
+          grep -h "Tests run:" diag/mvn.log | sed 's/^\[[A-Z]*\] //' | tee -a diag/results.txt
+          R=flink-runtime/target/surefire-reports
+          mkdir -p diag/reports && cp $R/*.txt diag/reports/ 2>/dev/null
+          grep -l -E "<<< (FAILURE|ERROR)!" $R/*.txt 2>/dev/null | xargs -r grep -h -E "^\S+ -- Time elapsed.*<<< (FAILURE|ERROR)!" > diag/failed-tests.txt
+          echo "failed tests: $(wc -l < diag/failed-tests.txt)" | tee -a diag/results.txt
+          gzip -f diag/mvn.log
+          exit 0
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### ${{ matrix.apr }} libapr1"; echo '```'; cat diag/libs-before.txt diag/libs-after.txt diag/openssl-check.txt diag/results.txt 2>/dev/null; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diag-ssl-${{ matrix.apr }}
+          path: diag/

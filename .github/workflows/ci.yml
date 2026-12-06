@@ -20,6 +20,8 @@ name: "Flink CI (beta)"
 
 on:
   push:
+    branches-ignore:
+      - 'diag-ssl-apr'
     paths-ignore:
       - 'docs/**'
       - '.idea/**'
