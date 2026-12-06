@@ -347,6 +347,7 @@ class RescaleTimelineITCase extends RescaleTimelineITCaseBase {
                             updateJobResourceRequirements(
                                     miniCluster, jobGraph, 1, PARALLELISM * 2);
 
+                            diagMark("kill-tm0", jobGraph);
                             miniCluster.terminateTaskManager(0);
 
                             // Wait for the failover to complete before snapshotting: the merge
@@ -388,6 +389,7 @@ class RescaleTimelineITCase extends RescaleTimelineITCaseBase {
                             updateJobResourceRequirements(
                                     miniCluster, jobGraph, 1, PARALLELISM * 2);
 
+                            diagMark("snapshot", jobGraph);
                             return miniCluster.getExecutionGraphInfo(jobGraph.getJobID()).join();
                         });
         runAdaptedParameterizedAssertion(

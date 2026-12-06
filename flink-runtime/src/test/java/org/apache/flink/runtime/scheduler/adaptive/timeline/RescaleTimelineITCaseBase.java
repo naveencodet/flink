@@ -46,6 +46,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -65,6 +67,44 @@ abstract class RescaleTimelineITCaseBase {
     private static final int MAX_COOLDOWN_RACE_ATTEMPTS = 3;
 
     private static final Logger LOG = LoggerFactory.getLogger(RescaleTimelineITCaseBase.class);
+
+    // DO NOT MERGE: FLINK-40789 cooldown diagnostics. DIAG_COOLDOWN=race sends the requirements
+    // update right after RUNNING and runs each scenario once, as on master; any other value waits
+    // out the cooldown and retries, as in the fix. DIAG_COOLDOWN_DELAY_MS sleeps between the
+    // update and the test's next action. DIAG_COOLDOWN_FORCE_RETRY=1 makes the first attempt of
+    // each scenario skip the wait and sleep 150 ms after the update, to exercise the retry.
+    private static final boolean DIAG_COOLDOWN_RACE = "race".equals(System.getenv("DIAG_COOLDOWN"));
+    private static final long DIAG_COOLDOWN_DELAY_MS = diagLong("DIAG_COOLDOWN_DELAY_MS");
+    private static final boolean DIAG_COOLDOWN_FORCE_RETRY =
+            "1".equals(System.getenv("DIAG_COOLDOWN_FORCE_RETRY"));
+    private int diagAttempt;
+
+    private static long diagLong(String name) {
+        final String value = System.getenv(name);
+        return value == null || value.isEmpty() ? 0L : Long.parseLong(value);
+    }
+
+    private boolean diagSkipCooldownWait() {
+        return DIAG_COOLDOWN_RACE || (DIAG_COOLDOWN_FORCE_RETRY && diagAttempt == 1);
+    }
+
+    protected void diagMark(String event, JobGraph jobGraph) {
+        LOG.info("RESDIAG cd {} job={} attempt={}", event, jobGraph.getJobID(), diagAttempt);
+    }
+
+    private static String diagHistory(ExecutionGraphInfo executionGraphInfo) {
+        return rescaleHistoryOf(executionGraphInfo).stream()
+                .map(
+                        r ->
+                                r.getTriggerCause()
+                                        + "/"
+                                        + r.getTerminatedReason()
+                                        + "/"
+                                        + r.getStartTimestamp()
+                                        + "/"
+                                        + r.getEndTimestamp())
+                .collect(Collectors.joining(";"));
+    }
 
     protected MiniClusterResource miniClusterResource;
 
@@ -110,6 +150,11 @@ abstract class RescaleTimelineITCaseBase {
         // extra rescale breaks the expected history. Collecting garbage here, before the test
         // submits its job, keeps young GCs out of that window.
         System.gc();
+        LOG.info(
+                "RESDIAG cluster started cooldown={} delayMs={} forceRetry={}",
+                DIAG_COOLDOWN_RACE ? "race" : "wait",
+                DIAG_COOLDOWN_DELAY_MS,
+                DIAG_COOLDOWN_FORCE_RETRY);
     }
 
     @AfterEach
@@ -133,8 +178,11 @@ abstract class RescaleTimelineITCaseBase {
 
     protected void waitForVertexParallelismReachedAndJobRunning(
             JobGraph jobGraph, JobVertexID jobVertexId, int targetParallelism) throws Exception {
+        final AtomicInteger parallelismPolls = new AtomicInteger();
+        final AtomicInteger runningPolls = new AtomicInteger();
         CommonTestUtils.waitUntilCondition(
                 () -> {
+                    parallelismPolls.incrementAndGet();
                     final ArchivedExecutionGraph archivedExecutionGraph =
                             miniClusterResource
                                     .getMiniCluster()
@@ -149,14 +197,32 @@ abstract class RescaleTimelineITCaseBase {
                     return executionJobVertex.getParallelism() == targetParallelism;
                 });
         CommonTestUtils.waitUntilCondition(
-                () ->
-                        miniClusterResource.getMiniCluster().getJobStatus(jobGraph.getJobID()).get()
-                                == JobStatus.RUNNING);
+                () -> {
+                    runningPolls.incrementAndGet();
+                    return miniClusterResource
+                                    .getMiniCluster()
+                                    .getJobStatus(jobGraph.getJobID())
+                                    .get()
+                            == JobStatus.RUNNING;
+                });
+        LOG.info(
+                "RESDIAG cd running-seen job={} target={} parallelismPolls={} runningPolls={} attempt={}",
+                jobGraph.getJobID(),
+                targetParallelism,
+                parallelismPolls.get(),
+                runningPolls.get(),
+                diagAttempt);
     }
 
     protected void updateJobResourceRequirements(
             MiniCluster miniCluster, JobGraph jobGraph, int lowerBound, int upperBound)
             throws ExecutionException, InterruptedException {
+        LOG.info(
+                "RESDIAG cd update-send job={} bounds={}-{} attempt={}",
+                jobGraph.getJobID(),
+                lowerBound,
+                upperBound,
+                diagAttempt);
         miniCluster
                 .updateJobResourceRequirements(
                         jobGraph.getJobID(),
@@ -167,6 +233,21 @@ abstract class RescaleTimelineITCaseBase {
                                         upperBound)
                                 .build())
                 .get();
+        LOG.info("RESDIAG cd update-ack job={} attempt={}", jobGraph.getJobID(), diagAttempt);
+        final long delayMs =
+                diagAttempt == 0
+                        ? 0L
+                        : DIAG_COOLDOWN_FORCE_RETRY && diagAttempt == 1
+                                ? 150L
+                                : DIAG_COOLDOWN_DELAY_MS;
+        if (delayMs > 0) {
+            LOG.info(
+                    "RESDIAG cd delay job={} ms={} attempt={}",
+                    jobGraph.getJobID(),
+                    delayMs,
+                    diagAttempt);
+            Thread.sleep(delayMs);
+        }
     }
 
     /**
@@ -179,6 +260,11 @@ abstract class RescaleTimelineITCaseBase {
      * action; sent after it, the rescale stays open until the job's next transition.
      */
     protected void waitForCooldownToPass(JobGraph jobGraph) throws Exception {
+        if (diagSkipCooldownWait()) {
+            diagMark("cooldown-wait-skipped", jobGraph);
+            return;
+        }
+        final long waitStart = System.currentTimeMillis();
         final long runningSince =
                 miniClusterResource
                         .getMiniCluster()
@@ -187,6 +273,12 @@ abstract class RescaleTimelineITCaseBase {
                         .getStatusTimestamp(JobStatus.RUNNING);
         final long cooldownPassed = runningSince + 2 * EXECUTING_COOLDOWN.toMillis();
         CommonTestUtils.waitUntilCondition(() -> System.currentTimeMillis() >= cooldownPassed, 10L);
+        LOG.info(
+                "RESDIAG cd cooldown-wait job={} runningSince={} waitedMs={} attempt={}",
+                jobGraph.getJobID(),
+                runningSince,
+                System.currentTimeMillis() - waitStart,
+                diagAttempt);
     }
 
     /**
@@ -198,14 +290,33 @@ abstract class RescaleTimelineITCaseBase {
      */
     protected ExecutionGraphInfo runRetryingCooldownRace(
             Configuration configuration, Scenario scenario) throws Exception {
+        try {
+            return diagRunRetryingCooldownRace(configuration, scenario);
+        } finally {
+            diagAttempt = 0;
+        }
+    }
+
+    private ExecutionGraphInfo diagRunRetryingCooldownRace(
+            Configuration configuration, Scenario scenario) throws Exception {
         for (int attempt = 1; ; attempt++) {
+            diagAttempt = attempt;
             final ExecutionGraphInfo executionGraphInfo =
                     scenario.run(miniClusterResource.getMiniCluster());
             final Optional<Rescale> closedByCooldown =
                     rescaleHistoryOf(executionGraphInfo).stream()
                             .filter(RescaleTimelineITCaseBase::isUpdateRescaleClosedByCooldown)
                             .findFirst();
-            if (!closedByCooldown.isPresent() || attempt == MAX_COOLDOWN_RACE_ATTEMPTS) {
+            LOG.info(
+                    "RESDIAG cd scenario-done job={} attempt={} mode={} closedByCooldown={} history={}",
+                    executionGraphInfo.getArchivedExecutionGraph().getJobID(),
+                    attempt,
+                    DIAG_COOLDOWN_RACE ? "race" : "wait",
+                    closedByCooldown.isPresent(),
+                    diagHistory(executionGraphInfo));
+            if (DIAG_COOLDOWN_RACE
+                    || !closedByCooldown.isPresent()
+                    || attempt == MAX_COOLDOWN_RACE_ATTEMPTS) {
                 return executionGraphInfo;
             }
             LOG.warn(
