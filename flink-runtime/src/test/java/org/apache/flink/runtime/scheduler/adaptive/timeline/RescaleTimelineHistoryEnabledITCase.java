@@ -102,6 +102,7 @@ class RescaleTimelineHistoryEnabledITCase extends RescaleTimelineITCaseBase {
 
         updateJobResourceRequirements(miniCluster, jobGraph, 1, PARALLELISM * 2);
 
+        diagMark("cancel", jobGraph);
         miniCluster.cancelJob(jobGraph.getJobID());
 
         waitUntilConditionWithTimeout(
@@ -124,6 +125,7 @@ class RescaleTimelineHistoryEnabledITCase extends RescaleTimelineITCaseBase {
 
         waitForVertexParallelismReachedAndJobRunning(jobGraph, JOB_VERTEX_ID, PARALLELISM);
 
+        diagMark("kill-tm1", jobGraph);
         miniCluster.terminateTaskManager(1);
 
         waitForVertexParallelismReachedAndJobRunning(
@@ -133,6 +135,7 @@ class RescaleTimelineHistoryEnabledITCase extends RescaleTimelineITCaseBase {
 
         updateJobResourceRequirements(miniCluster, jobGraph, 1, PARALLELISM * 2);
 
+        diagMark("kill-tm0", jobGraph);
         miniCluster.terminateTaskManager(0);
 
         waitUntilConditionWithTimeout(

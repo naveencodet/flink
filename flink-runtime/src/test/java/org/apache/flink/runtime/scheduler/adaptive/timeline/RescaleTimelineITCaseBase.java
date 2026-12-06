@@ -30,6 +30,7 @@ import org.apache.flink.runtime.jobgraph.JobVertex;
 import org.apache.flink.runtime.jobgraph.JobVertexID;
 import org.apache.flink.runtime.jobmanager.scheduler.SlotSharingGroup;
 import org.apache.flink.runtime.minicluster.MiniCluster;
+import org.apache.flink.runtime.scheduler.ExecutionGraphInfo;
 import org.apache.flink.runtime.testtasks.OnceBlockingNoOpInvokable;
 import org.apache.flink.runtime.testutils.CommonTestUtils;
 import org.apache.flink.runtime.testutils.MiniClusterResource;
@@ -37,9 +38,16 @@ import org.apache.flink.runtime.testutils.MiniClusterResourceConfiguration;
 import org.apache.flink.streaming.util.RestartStrategyUtils;
 
 import org.junit.jupiter.api.AfterEach;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -55,6 +63,67 @@ abstract class RescaleTimelineITCaseBase {
     protected static final JobVertexID JOB_VERTEX_ID = new JobVertexID();
 
     protected static final Duration EXECUTING_COOLDOWN = Duration.ofMillis(100);
+
+    // DO NOT MERGE: FLINK-40789 cooldown diagnostics for the final fix. DIAG_COLD=1 skips the
+    // history-disabled variants, so a history-enabled variant is the first test in its JVM.
+    protected static final boolean DIAG_COLD = "1".equals(System.getenv("DIAG_COLD"));
+
+    private static final Logger LOG = LoggerFactory.getLogger(RescaleTimelineITCaseBase.class);
+
+    private JobGraph diagJob;
+    private boolean diagActed;
+
+    protected void diagMark(String event, JobGraph jobGraph) {
+        diagActed = true;
+        LOG.info("RESDIAG cd {} job={} attempt=1", event, jobGraph.getJobID());
+    }
+
+    private void diagScenarioDone() {
+        if (diagJob == null || !diagActed || miniClusterResource == null) {
+            diagJob = null;
+            diagActed = false;
+            return;
+        }
+        try {
+            final ExecutionGraphInfo info =
+                    miniClusterResource
+                            .getMiniCluster()
+                            .getExecutionGraphInfo(diagJob.getJobID())
+                            .get(10, TimeUnit.SECONDS);
+            final List<Rescale> history =
+                    info.getRescalesStatsSnapshot() == null
+                            ? Collections.emptyList()
+                            : info.getRescalesStatsSnapshot().getRescaleHistory();
+            final boolean closed =
+                    history.stream()
+                            .anyMatch(
+                                    r ->
+                                            r.getTriggerCause() == TriggerCause.UPDATE_REQUIREMENT
+                                                    && r.getTerminatedReason()
+                                                            == TerminatedReason
+                                                                    .NO_RESOURCES_OR_PARALLELISMS_CHANGE);
+            LOG.info(
+                    "RESDIAG cd scenario-done job={} attempt=1 mode=wait closedByCooldown={} history={}",
+                    diagJob.getJobID(),
+                    closed,
+                    history.stream()
+                            .map(
+                                    r ->
+                                            r.getTriggerCause()
+                                                    + "/"
+                                                    + r.getTerminatedReason()
+                                                    + "/"
+                                                    + r.getStartTimestamp()
+                                                    + "/"
+                                                    + r.getEndTimestamp())
+                            .collect(Collectors.joining(";")));
+        } catch (Exception e) {
+            LOG.info("RESDIAG cd scenario-done-failed job={} attempt=1", diagJob.getJobID(), e);
+        } finally {
+            diagJob = null;
+            diagActed = false;
+        }
+    }
 
     protected MiniClusterResource miniClusterResource;
 
@@ -88,10 +157,12 @@ abstract class RescaleTimelineITCaseBase {
                                 .setNumberTaskManagers(NUMBER_TASK_MANAGERS)
                                 .build());
         miniClusterResource.before();
+        LOG.info("RESDIAG cluster started cooldown=wait cold={}", DIAG_COLD);
     }
 
     @AfterEach
     void tearDown() {
+        diagScenarioDone();
         if (miniClusterResource != null) {
             miniClusterResource.after();
         }
@@ -111,8 +182,11 @@ abstract class RescaleTimelineITCaseBase {
 
     protected void waitForVertexParallelismReachedAndJobRunning(
             JobGraph jobGraph, JobVertexID jobVertexId, int targetParallelism) throws Exception {
+        final AtomicInteger parallelismPolls = new AtomicInteger();
+        final AtomicInteger runningPolls = new AtomicInteger();
         CommonTestUtils.waitUntilCondition(
                 () -> {
+                    parallelismPolls.incrementAndGet();
                     final ArchivedExecutionGraph archivedExecutionGraph =
                             miniClusterResource
                                     .getMiniCluster()
@@ -127,9 +201,20 @@ abstract class RescaleTimelineITCaseBase {
                     return executionJobVertex.getParallelism() == targetParallelism;
                 });
         CommonTestUtils.waitUntilCondition(
-                () ->
-                        miniClusterResource.getMiniCluster().getJobStatus(jobGraph.getJobID()).get()
-                                == JobStatus.RUNNING);
+                () -> {
+                    runningPolls.incrementAndGet();
+                    return miniClusterResource
+                                    .getMiniCluster()
+                                    .getJobStatus(jobGraph.getJobID())
+                                    .get()
+                            == JobStatus.RUNNING;
+                });
+        LOG.info(
+                "RESDIAG cd running-seen job={} target={} parallelismPolls={} runningPolls={} attempt=1",
+                jobGraph.getJobID(),
+                targetParallelism,
+                parallelismPolls.get(),
+                runningPolls.get());
     }
 
     /**
@@ -142,6 +227,7 @@ abstract class RescaleTimelineITCaseBase {
      * action; sent after it, the rescale stays open until the job's next transition.
      */
     protected void waitForCooldownToPass(JobGraph jobGraph) throws Exception {
+        final long waitStart = System.currentTimeMillis();
         final long runningSince =
                 miniClusterResource
                         .getMiniCluster()
@@ -150,11 +236,22 @@ abstract class RescaleTimelineITCaseBase {
                         .getStatusTimestamp(JobStatus.RUNNING);
         final long cooldownPassed = runningSince + 2 * EXECUTING_COOLDOWN.toMillis();
         CommonTestUtils.waitUntilCondition(() -> System.currentTimeMillis() >= cooldownPassed, 10L);
+        LOG.info(
+                "RESDIAG cd cooldown-wait job={} runningSince={} waitedMs={} attempt=1",
+                jobGraph.getJobID(),
+                runningSince,
+                System.currentTimeMillis() - waitStart);
     }
 
     protected void updateJobResourceRequirements(
             MiniCluster miniCluster, JobGraph jobGraph, int lowerBound, int upperBound)
             throws ExecutionException, InterruptedException {
+        diagJob = jobGraph;
+        LOG.info(
+                "RESDIAG cd update-send job={} bounds={}-{} attempt=1",
+                jobGraph.getJobID(),
+                lowerBound,
+                upperBound);
         miniCluster
                 .updateJobResourceRequirements(
                         jobGraph.getJobID(),
@@ -165,6 +262,7 @@ abstract class RescaleTimelineITCaseBase {
                                         upperBound)
                                 .build())
                 .get();
+        LOG.info("RESDIAG cd update-ack job={} attempt=1", jobGraph.getJobID());
     }
 
     protected static void assertTerminalRelatedFields(

@@ -46,6 +46,7 @@ import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 /**
  * Tests for recording rescale history by {@link DefaultRescaleTimeline} or {@link
@@ -70,6 +71,11 @@ class RescaleTimelineITCase extends RescaleTimelineITCaseBase {
 
     @BeforeEach
     void setUp() throws Exception {
+        assumeFalse(
+                DIAG_COLD
+                        && configuration.get(WebOptions.MAX_ADAPTIVE_SCHEDULER_RESCALE_HISTORY_SIZE)
+                                <= 0,
+                "DO NOT MERGE: diag cold run of the history-enabled variant only");
         OnceBlockingNoOpInvokable.reset();
         startCluster(configuration);
     }
@@ -342,6 +348,7 @@ class RescaleTimelineITCase extends RescaleTimelineITCaseBase {
 
         updateJobResourceRequirements(miniCluster, jobGraph, 1, PARALLELISM * 2);
 
+        diagMark("kill-tm0", jobGraph);
         miniCluster.terminateTaskManager(0);
 
         // Wait for the failover to complete before snapshotting: the merge that re-stamps the
@@ -376,6 +383,8 @@ class RescaleTimelineITCase extends RescaleTimelineITCaseBase {
         waitForCooldownToPass(jobGraph);
 
         updateJobResourceRequirements(miniCluster, jobGraph, 1, PARALLELISM * 2);
+
+        diagMark("snapshot", jobGraph);
 
         final ExecutionGraphInfo executionGraphInfo =
                 miniCluster.getExecutionGraphInfo(jobGraph.getJobID()).join();
