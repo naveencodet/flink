@@ -340,7 +340,7 @@ jobs:
           key: ${{ steps.job-init.outputs.maven-cache-key }}
 
   e2e:
-    name: "E2E (group ${{ matrix.group }})"
+    name: "E2E (group ${{ matrix.group }}, shard ${{ matrix.shard }})"
     needs: compile
     # the end to end tests are not executed in Flink's CI Docker container due to problems when running Docker-in-Docker
     runs-on: ubuntu-26.04
@@ -365,6 +365,7 @@ jobs:
       fail-fast: false
       matrix:
         group: [3]
+        shard: [1, 2, 3, 4, 5, 6]
 
     steps:
       - name: "Flink Checkout"
@@ -468,7 +469,7 @@ jobs:
         uses: actions/upload-artifact@v7
         if: ${{ always() && steps.test-run.outputs.debug-files-output-dir != '' }}
         with:
-          name: logs-e2e-${{ needs.compile.outputs.stringified-workflow-name }}-${{ github.run_number }}-${{ matrix.group }}-${{ steps.test-run.outputs.debug-files-name }}
+          name: logs-e2e-${{ needs.compile.outputs.stringified-workflow-name }}-${{ github.run_number }}-${{ matrix.group }}-${{ matrix.shard }}-${{ steps.test-run.outputs.debug-files-name }}
           path: ${{ steps.test-run.outputs.debug-files-output-dir }}
 
       - name: "Save Docker images to Cache"
