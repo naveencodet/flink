@@ -19,10 +19,11 @@
 
 # DEBUG ONLY (FLINK-41696 investigation, never to be merged).
 # Runs the RocksDB memory control job several times on the same machine, each on a fresh
-# cluster, in these variants:
-#   base    - the settings of test_rocksdb_state_memory_control.sh
-#   stall   - WriteBufferManager created with allowStall=true
-#   threads - state.backend.rocksdb.thread.num=8, i.e. 2 flush threads instead of 1
+# cluster, with allowStall=false (Flink's default) and these variants:
+#   sN      - the settings of test_rocksdb_state_memory_control.sh, but the source sleeps N ms
+#             after each record (the test uses 1 ms), so each source emits at most 1000/N per second
+#   brokenN - like sN, but with a 4x WriteBufferManager capacity, to check that the memory check
+#             still fails when the limit is not enforced
 # It records RocksDB memory metrics, flush activity from the RocksDB LOG, disk and CPU usage.
 
 source "$(dirname "$0")"/common.sh
@@ -32,7 +33,7 @@ function reset_rocksdb_log_level {
   set_config_key "state.backend.rocksdb.log.level" "INFO_LEVEL"
 }
 
-ARMS=${ARMS:-"base stall threads base stall threads"}
+ARMS=${ARMS:-"s6 s8 s10 s6 s8 broken8"}
 PARALLELISM=2
 OUT_DIR="${DEBUG_FILES_OUTPUT_DIR:-$TEST_DATA_DIR}/rocksdb-diag"
 mkdir -p "$OUT_DIR"
@@ -159,15 +160,13 @@ for arm in $ARMS; do
   iter=$((iter + 1))
   echo "### iteration $iter, arm $arm"
   case "$arm" in
-    base) stall=false; threads=2 ;;
-    stall) stall=true; threads=2 ;;
-    threads) stall=false; threads=8 ;;
+    s[0-9]*) sleep_ms=${arm#s}; factor=1 ;;
+    broken[0-9]*) sleep_ms=${arm#broken}; factor=4 ;;
     *) echo "unknown arm $arm"; exit 1 ;;
   esac
   iter_dir="$OUT_DIR/iteration-$iter-$arm"
   mkdir -p "$iter_dir/rocksdb-logs"
-  set_config_key "env.java.opts.taskmanager" "-Dflink.debug.wbm.allowStall=$stall"
-  set_config_key "state.backend.rocksdb.thread.num" "$threads"
+  set_config_key "env.java.opts.taskmanager" "-Dflink.debug.wbm.allowStall=false -Dflink.debug.wbm.capacityFactor=$factor"
   set_config_key "state.backend.rocksdb.log.dir" "$iter_dir/rocksdb-logs"
   CHECKPOINT_DIR="$TEST_DATA_DIR/checkpoints-$iter"
   mkdir -p "$CHECKPOINT_DIR"
@@ -180,7 +179,7 @@ for arm in $ARMS; do
     --state_backend rocks \
     --state_backend.checkpoint_directory "file://$CHECKPOINT_DIR" \
     --state_backend.rocks.incremental true \
-    --sequence_generator_source.sleep_time 1 \
+    --sequence_generator_source.sleep_time "$sleep_ms" \
     --sequence_generator_source.keyspace 1000000 \
     --sequence_generator_source.payload_size 50000 \
     --useValueState true \
@@ -218,8 +217,8 @@ for arm in $ARMS; do
     END { if (n) printf "us=%.0f sy=%.0f wa=%.0f bo=%.0fMBps maxBlocked=%d", us / n, sy / n, wa / n, bo / n / 1024, b }' "$iter_dir/vmstat.txt")
   disk=$(disk_delta "$iter_dir/disk-before.txt" "$iter_dir/disk-after.txt" "$run_seconds")
   io_pressure=$(awk -v a="$psi_after" -v b="$psi_before" -v s="$run_seconds" 'BEGIN { printf "%.0f%%", (a - b) / 1e4 / s }')
-  wbm=$(grep -h "DEBUG FLINK-41696" "$FLINK_LOG_DIR"/*taskexecutor*.log* | sed 's/.*allowStall/allowStall/' | sort -u | tr '\n' ' ')
-  echo "RESULT iteration=$iter arm=$arm time10k=${run_seconds}s $peaks | $(flush_stats "$iter_dir/rocksdb-logs") | disk $disk ioPressure=$io_pressure | cpu $cpu | threads $(cat "$iter_dir/rocksdb-threads.txt") | $wbm" \
+  wbm=$(grep -h "DEBUG FLINK-41696" "$FLINK_LOG_DIR"/*taskexecutor*.log* | sed 's/.*capacity/capacity/' | sort -u | tr '\n' ' ')
+  echo "RESULT iteration=$iter arm=$arm time10k=${run_seconds}s rate=$((10000 / run_seconds))/s $peaks | $(flush_stats "$iter_dir/rocksdb-logs") | disk $disk ioPressure=$io_pressure | cpu $cpu | threads $(cat "$iter_dir/rocksdb-threads.txt") | $wbm" \
     | tee -a "$OUT_DIR/results.txt"
 
   mkdir -p "$iter_dir/flink-logs"

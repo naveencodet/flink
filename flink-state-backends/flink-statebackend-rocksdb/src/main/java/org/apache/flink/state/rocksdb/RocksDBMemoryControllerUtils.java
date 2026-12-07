@@ -125,11 +125,16 @@ public class RocksDBMemoryControllerUtils {
         final boolean allowStall =
                 Boolean.parseBoolean(
                         System.getProperties().getProperty("flink.debug.wbm.allowStall"));
+        // DEBUG ONLY (FLINK-41696): -Dflink.debug.wbm.capacityFactor=4 simulates a broken limit
+        final double capacityFactor =
+                Double.parseDouble(
+                        System.getProperties().getProperty("flink.debug.wbm.capacityFactor", "1"));
+        final long capacity = (long) (writeBufferManagerCapacity * capacityFactor);
         LOG.info(
                 "DEBUG FLINK-41696: WriteBufferManager capacity {} bytes, allowStall {}",
-                writeBufferManagerCapacity,
+                capacity,
                 allowStall);
-        return new WriteBufferManager(writeBufferManagerCapacity, cache, allowStall);
+        return new WriteBufferManager(capacity, cache, allowStall);
     }
 
     /**
