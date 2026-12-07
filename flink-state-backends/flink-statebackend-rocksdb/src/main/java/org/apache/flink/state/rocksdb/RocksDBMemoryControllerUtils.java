@@ -122,7 +122,9 @@ public class RocksDBMemoryControllerUtils {
     static WriteBufferManager createWriteBufferManager(
             long writeBufferManagerCapacity, Cache cache) {
         // DEBUG ONLY (FLINK-41696): -Dflink.debug.wbm.allowStall=true stalls writes at the limit
-        final boolean allowStall = Boolean.getBoolean("flink.debug.wbm.allowStall");
+        final boolean allowStall =
+                Boolean.parseBoolean(
+                        System.getProperties().getProperty("flink.debug.wbm.allowStall"));
         LOG.info(
                 "DEBUG FLINK-41696: WriteBufferManager capacity {} bytes, allowStall {}",
                 writeBufferManagerCapacity,
