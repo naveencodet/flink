@@ -53,3 +53,15 @@ jobs:
       s3_bucket: ${{ secrets.IT_CASE_S3_BUCKET }}
       s3_access_key: ${{ secrets.IT_CASE_S3_ACCESS_KEY }}
       s3_secret_key: ${{ secrets.IT_CASE_S3_SECRET_KEY }}
+  # DEBUG ONLY (FLINK-41696): also run the diagnostics on Java 21, as in the FLINK-41622 failure
+  ci-java21:
+    name: "Java 21"
+    uses: ./.github/workflows/template.flink-ci.yml
+    with:
+      workflow-caller-id: java21
+      environment: 'PROFILE="-Djdk21 -Pjava21-target"'
+      jdk_version: 21
+    secrets:
+      s3_bucket: ${{ secrets.IT_CASE_S3_BUCKET }}
+      s3_access_key: ${{ secrets.IT_CASE_S3_ACCESS_KEY }}
+      s3_secret_key: ${{ secrets.IT_CASE_S3_SECRET_KEY }}

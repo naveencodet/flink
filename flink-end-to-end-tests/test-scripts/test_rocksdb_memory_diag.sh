@@ -18,43 +18,53 @@
 ################################################################################
 
 # DEBUG ONLY (FLINK-41696 investigation, never to be merged).
-# Runs the RocksDB memory control job several times on the same machine, each on a fresh
-# cluster, with allowStall=false (Flink's default) and these variants:
-#   sN      - the settings of test_rocksdb_state_memory_control.sh, but the source sleeps N ms
-#             after each record (the test uses 1 ms), so each source emits at most 1000/N per second
-#   brokenN - like sN, but with a 4x WriteBufferManager capacity, to check that the memory check
-#             still fails when the limit is not enforced
-# It records RocksDB memory metrics, flush activity from the RocksDB LOG, disk and CPU usage.
+# Runs the RocksDB memory control job many times on one machine, each on a fresh cluster, with
+# Flink's default WriteBufferManager (allowStall=false) in every iteration:
+#   pN - exactly the settings and metrics of test_rocksdb_state_memory_control.sh, with the source
+#        sleeping N ms after each record (the test uses 1 ms). Nothing else runs during the job.
+#   iN - the same load, instrumented: all RocksDB memory metrics every 200 ms, RocksDB INFO log,
+#        TaskManager GC log, per-second disk and CPU samples.
+# The arm order is rotated per shard, and the disk speed test runs only after all iterations.
 
 source "$(dirname "$0")"/common.sh
 
-# start_cluster resets the RocksDB log level to HEADER_LEVEL, but flush events need INFO_LEVEL
+ROCKSDB_LOG_LEVEL=HEADER_LEVEL
+# start_cluster calls this; the instrumented arms need INFO_LEVEL for flush events
 function reset_rocksdb_log_level {
-  set_config_key "state.backend.rocksdb.log.level" "INFO_LEVEL"
+  set_config_key "state.backend.rocksdb.log.level" "$ROCKSDB_LOG_LEVEL"
 }
 
-ARMS=${ARMS:-"s6 s8 s10 s6 s8 broken8"}
+ARM_LIST=(${ARMS:-p1 p2 p3 p4 p5 i1 i3 i5 p1 p2 p3 p4 p5})
+OFFSET=$(( (${E2E_DIAG_SHARD:-1} - 1) * 2 % ${#ARM_LIST[@]} ))
+ARM_ORDER=("${ARM_LIST[@]:OFFSET}" "${ARM_LIST[@]:0:OFFSET}")
+LIMIT=200000000
 PARALLELISM=2
 OUT_DIR="${DEBUG_FILES_OUTPUT_DIR:-$TEST_DATA_DIR}/rocksdb-diag"
 mkdir -p "$OUT_DIR"
 TEST_PROGRAM_JAR=${END_TO_END_DIR}/flink-rocksdb-state-memory-control-test/target/RocksDBStateMemoryControlTestProgram.jar
 
+TEST_METRICS="size-all-mem-tables cur-size-active-mem-table num-immutable-mem-table block-cache-usage estimate-table-readers-mem"
 DIAG_METRICS="block-cache-usage block-cache-pinned-usage block-cache-capacity size-all-mem-tables cur-size-all-mem-tables cur-size-active-mem-table num-immutable-mem-table mem-table-flush-pending num-running-flushes num-running-compactions compaction-pending estimate-table-readers-mem is-write-stopped actual-delayed-write-rate"
 
 function machine_info() {
   echo "### machine"
+  echo "shard: ${E2E_DIAG_SHARD:-?} arm order: ${ARM_ORDER[*]}"
   echo "nproc: $(nproc)"
   lscpu | grep -E "Model name|^CPU\(s\)|Thread|MHz"
   free -m
   echo -n "azure vmSize: "
   curl -s -m 2 -H Metadata:true "http://169.254.169.254/metadata/instance/compute/vmSize?api-version=2021-02-01&format=text" || echo "n/a"
   echo
+  java -version 2>&1 | head -1
   findmnt -T "$TEST_DATA_DIR" || true
   lsblk -d -o NAME,ROTA,SIZE,MODEL || true
-  echo "### disk write test: 512MB direct I/O"
+}
+
+function disk_speed() {
+  echo "### disk write test after all iterations: 512MB direct I/O"
   dd if=/dev/zero of="$TEST_DATA_DIR/ddtest" bs=1M count=512 oflag=direct 2>&1 | tail -1
-  echo "### disk write test: 2GB buffered + fdatasync"
-  dd if=/dev/urandom of="$TEST_DATA_DIR/ddtest" bs=1M count=2048 conv=fdatasync 2>&1 | tail -1
+  echo "### disk write test after all iterations: 2GB buffered + fdatasync"
+  dd if=/dev/zero of="$TEST_DATA_DIR/ddtest" bs=1M count=2048 conv=fdatasync 2>&1 | tail -1
   rm -f "$TEST_DATA_DIR/ddtest"
 }
 
@@ -66,34 +76,42 @@ function disk_snapshot() {
 function disk_delta() {
   local before=$1 after=$2 seconds=$3
   awk -v s="$seconds" 'NR == FNR { w[$1] = $2; t[$1] = $3; next }
-    ($1 in w) && $2 > w[$1] { printf "%s:%.0fMB/%.0fMBps/util%.0f%% ", $1, ($2 - w[$1]) * 512 / 1e6, ($2 - w[$1]) * 512 / 1e6 / s, ($3 - t[$1]) / 10 / s }' "$before" "$after"
+    ($1 in w) && $2 > w[$1] { printf "%s:%.0fMBps/util%.0f%% ", $1, ($2 - w[$1]) * 512 / 1e6 / s, ($3 - t[$1]) / 10 / s }' "$before" "$after"
 }
 
-function io_pressure_total() {
-  awk '/^some/ { sub("total=", "", $5); print $5 }' /proc/pressure/io 2>/dev/null || echo 0
+# per-second samples of the busiest device: peak write rate and seconds at >= 90% utilization
+function disk_series_summary() {
+  awk '{ t = $1
+    for (i = 2; i + 2 <= NF; i += 3) {
+      d = $i; w = $(i + 1); k = $(i + 2)
+      if (d in pw) {
+        dt = t - pt; if (dt < 1) dt = 1
+        mb = (w - pw[d]) * 512 / 1e6 / dt; u = (k - pk[d]) / 10 / dt
+        tot[d] += w - pw[d]; if (mb > mx[d]) mx[d] = mb; if (u >= 90) busy[d]++; n[d]++
+      }
+      pw[d] = w; pk[d] = k
+    }
+    pt = t }
+    END { best = ""; for (d in tot) if (best == "" || tot[d] > tot[best]) best = d
+      if (best != "") printf "%s peak=%.0fMBps busy90=%d/%ds", best, mx[best], busy[best], n[best] }' "$1"
 }
 
-metric_name_filter="numRecordsIn"
-for m in $DIAG_METRICS; do
-  set_config_key "state.backend.rocksdb.metrics.$m" "true"
-  metric_name_filter="$metric_name_filter,rocksdb.$m"
-done
-
-set_config_key "taskmanager.numberOfTaskSlots" "$PARALLELISM"
-set_config_key "taskmanager.memory.process.size" "1184m"
-set_config_key "taskmanager.memory.managed.size" "300m"
-set_config_key "state.backend.rocksdb.memory.managed" "true"
-set_config_key "state.backend.rocksdb.memory.write-buffer-ratio" "0.8"
-set_config_key "metrics.fetcher.update-interval" "1000"
-setup_flink_slf4j_metric_reporter "$metric_name_filter"
-
-machine_info | tee "$OUT_DIR/machine.txt"
+function gc_summary() {
+  awk '/Pause/ && /ms$/ && !/Concurrent/ { v = $NF; sub(/ms$/, "", v); v += 0; n++; s += v; if (v > m) m = v }
+    END { printf "gcPauses=%d gcTotalMs=%.0f gcMaxMs=%.0f", n, s, m }' "$1" 2>/dev/null
+}
 
 function tm_logs_oldest_first() {
   # the TM log rotates (.log.2 is older than .log.1, which is older than .log)
   ls "$FLINK_LOG_DIR"/*taskexecutor*.log* \
     | awk '{ n = 0; if (match($0, /\.log\.[0-9]+$/)) n = substr($0, RSTART + 5) + 0; print n "\t" $0 }' \
     | sort -k1,1nr | cut -f2
+}
+
+# The test's own measure: block-cache-usage of the window operator's subtask, every Nth sample
+function test_peak() {
+  tm_logs_oldest_first | xargs grep -h "\.RocksDB test job\.TumblingWindowOperator\.$1\.window-contents\.rocksdb\.block-cache-usage:" \
+    | sed 's/.* //' | awk -v e="${2:-1}" '(NR - 1) % e == 0 && $1 + 0 > m { m = $1 + 0 } END { print m + 0 }'
 }
 
 # For each sample, per slot (operator subtask index): shared cache values and sums of the
@@ -131,43 +149,62 @@ function summarize_iteration() {
     }'
 }
 
-# Flushes of all RocksDB instances: count, reasons, bytes written and time spent.
+# Flushes of all RocksDB instances: count, bytes written and time spent.
 function flush_stats() {
   cat "$1"/* 2>/dev/null | awk '
-    /"event": "flush_started"/ {
-      n++
-      if (match($0, /"flush_reason": "[^"]*"/)) { r = substr($0, RSTART + 17, RLENGTH - 18); gsub(/ /, "_", r); reasons[r]++ }
-    }
-    /Level-0 flush table #[0-9]+: [0-9]+ bytes/ {
-      match($0, /: [0-9]+ bytes/); bytes += substr($0, RSTART + 2, RLENGTH - 8) + 0
-    }
-    /Flush lasted [0-9]+ microseconds/ {
-      match($0, /Flush lasted [0-9]+/); us = substr($0, RSTART + 13, RLENGTH - 13) + 0
-      total += us; if (us > max) max = us; f++
-    }
+    /"event": "flush_started"/ { n++ }
+    /Level-0 flush table #[0-9]+: [0-9]+ bytes/ { match($0, /: [0-9]+ bytes/); bytes += substr($0, RSTART + 2, RLENGTH - 8) + 0 }
+    /Flush lasted [0-9]+ microseconds/ { match($0, /Flush lasted [0-9]+/); us = substr($0, RSTART + 13, RLENGTH - 13) + 0; total += us; f++ }
     /Stopping writes/ { stops++ }
-    /Stalling writes/ { stalls++ }
-    END {
-      printf "flushes=%d flushedMB=%.0f flushMBps=%.0f avgFlushMs=%.0f maxFlushMs=%.0f stopMsgs=%d stallMsgs=%d reasons=",
-        n, bytes / 1e6, total ? bytes / total : 0, f ? total / f / 1000 : 0, max / 1000, stops, stalls
-      for (r in reasons) printf "%s:%d,", r, reasons[r]
-    }'
+    END { printf "flushes=%d flushMBps=%.0f avgFlushMs=%.0f stopMsgs=%d", n, total ? bytes / total : 0, f ? total / f / 1000 : 0, stops }'
 }
+
+set_config_key "taskmanager.numberOfTaskSlots" "$PARALLELISM"
+set_config_key "taskmanager.memory.process.size" "1184m"
+set_config_key "taskmanager.memory.managed.size" "300m"
+set_config_key "state.backend.rocksdb.memory.managed" "true"
+set_config_key "state.backend.rocksdb.memory.write-buffer-ratio" "0.8"
+set_config_key "metrics.fetcher.update-interval" "1000"
+
+machine_info | tee "$OUT_DIR/machine.txt"
 
 # common.sh helpers modify a global "i", so the loop uses its own variable
 iter=0
-for arm in $ARMS; do
+for arm in "${ARM_ORDER[@]}"; do
   iter=$((iter + 1))
+  sleep_ms=${arm#?}
   echo "### iteration $iter, arm $arm"
-  case "$arm" in
-    s[0-9]*) sleep_ms=${arm#s}; factor=1 ;;
-    broken[0-9]*) sleep_ms=${arm#broken}; factor=4 ;;
-    *) echo "unknown arm $arm"; exit 1 ;;
-  esac
   iter_dir="$OUT_DIR/iteration-$iter-$arm"
   mkdir -p "$iter_dir/rocksdb-logs"
-  set_config_key "env.java.opts.taskmanager" "-Dflink.debug.wbm.allowStall=false -Dflink.debug.wbm.capacityFactor=$factor"
-  set_config_key "state.backend.rocksdb.log.dir" "$iter_dir/rocksdb-logs"
+  for m in $DIAG_METRICS; do
+    delete_config_key "state.backend.rocksdb.metrics.$m"
+  done
+  case "$arm" in
+    p[0-9]*)
+      for m in $TEST_METRICS; do
+        set_config_key "state.backend.rocksdb.metrics.$m" "true"
+      done
+      setup_flink_slf4j_metric_reporter "numRecordsIn,rocksdb.block-cache-usage"
+      ROCKSDB_LOG_LEVEL=HEADER_LEVEL
+      delete_config_key "state.backend.rocksdb.log.dir"
+      delete_config_key "env.java.opts.taskmanager"
+      instrumented=false
+      ;;
+    i[0-9]*)
+      metric_name_filter="numRecordsIn"
+      for m in $DIAG_METRICS; do
+        set_config_key "state.backend.rocksdb.metrics.$m" "true"
+        metric_name_filter="$metric_name_filter,rocksdb.$m"
+      done
+      setup_flink_slf4j_metric_reporter "$metric_name_filter"
+      set_config_key "metrics.reporter.slf4j.interval" "200 ms"
+      ROCKSDB_LOG_LEVEL=INFO_LEVEL
+      set_config_key "state.backend.rocksdb.log.dir" "$iter_dir/rocksdb-logs"
+      set_config_key "env.java.opts.taskmanager" "-Xlog:gc:file=$iter_dir/tm-gc.log"
+      instrumented=true
+      ;;
+    *) echo "unknown arm $arm"; exit 1 ;;
+  esac
   CHECKPOINT_DIR="$TEST_DATA_DIR/checkpoints-$iter"
   mkdir -p "$CHECKPOINT_DIR"
 
@@ -191,40 +228,41 @@ for arm in $ARMS; do
   wait_job_running "$JOB_ID"
   run_start=$(date +%s)
   disk_snapshot > "$iter_dir/disk-before.txt"
-  psi_before=$(io_pressure_total)
-  vmstat -n 1 > "$iter_dir/vmstat.txt" &
-  vmstat_pid=$!
-  (
-    sleep 20
-    tm_pid=$(pgrep -f org.apache.flink.runtime.taskexecutor.TaskManagerRunner | head -1)
-    ps -L -o comm= -p "$tm_pid" | grep -i rocksdb | sort | uniq -c | awk '{ printf "%s=%s ", $2, $1 }'
-  ) > "$iter_dir/rocksdb-threads.txt" 2>&1 &
-  threads_pid=$!
+  if [ "$instrumented" = true ]; then
+    vmstat -n 1 > "$iter_dir/vmstat.txt" &
+    vmstat_pid=$!
+    ( while :; do printf '%s ' "$(date +%s)"; disk_snapshot | tr '\n' ' '; echo; sleep 1; done ) > "$iter_dir/disk-ts.txt" &
+    disk_ts_pid=$!
+  fi
 
   wait_oper_metric_num_in_records TumblingWindowOperator.0 10000 'RocksDB test job'
   run_seconds=$(( $(date +%s) - run_start ))
   disk_snapshot > "$iter_dir/disk-after.txt"
-  psi_after=$(io_pressure_total)
-  kill "$vmstat_pid" 2>/dev/null
-  wait "$threads_pid" 2>/dev/null
+  if [ "$instrumented" = true ]; then
+    kill "$vmstat_pid" "$disk_ts_pid" 2>/dev/null
+  fi
   cancel_job "$JOB_ID"
   stop_cluster
 
-  summarize_iteration > "$iter_dir/summary.txt"
-  peaks=$(awk 'NR > 1 { if ($3 > m[$2]) m[$2] = $3; if ($6 > t[$2]) t[$2] = $6; if ($7 > q[$2]) q[$2] = $7; if ($10 > z[$2]) z[$2] = $10 }
-    END { printf "cache=%.0f/%.0fMB memtables=%.0f/%.0fMB immutable=%d/%d writeStopped=%d/%d", m[0], m[1], t[0], t[1], q[0], q[1], z[0], z[1] }' "$iter_dir/summary.txt")
-  cpu=$(awk 'NR > 3 { n++; us += $13; sy += $14; wa += $16; bo += $10; if ($2 > b) b = $2 }
-    END { if (n) printf "us=%.0f sy=%.0f wa=%.0f bo=%.0fMBps maxBlocked=%d", us / n, sy / n, wa / n, bo / n / 1024, b }' "$iter_dir/vmstat.txt")
-  disk=$(disk_delta "$iter_dir/disk-before.txt" "$iter_dir/disk-after.txt" "$run_seconds")
-  io_pressure=$(awk -v a="$psi_after" -v b="$psi_before" -v s="$run_seconds" 'BEGIN { printf "%.0f%%", (a - b) / 1e4 / s }')
-  wbm=$(grep -h "DEBUG FLINK-41696" "$FLINK_LOG_DIR"/*taskexecutor*.log* | sed 's/.*capacity/capacity/' | sort -u | tr '\n' ' ')
-  echo "RESULT iteration=$iter arm=$arm time10k=${run_seconds}s rate=$((10000 / run_seconds))/s $peaks | $(flush_stats "$iter_dir/rocksdb-logs") | disk $disk ioPressure=$io_pressure | cpu $cpu | threads $(cat "$iter_dir/rocksdb-threads.txt") | $wbm" \
-    | tee -a "$OUT_DIR/results.txt"
+  peak0=$(test_peak 0); peak1=$(test_peak 1)
+  verdict=pass
+  if [ "$peak0" -gt "$LIMIT" ] || [ "$peak1" -gt "$LIMIT" ]; then verdict=FAIL; fi
+  if [ "$peak0" -eq 0 ] || [ "$peak1" -eq 0 ]; then verdict=MISSING; fi
+  line="RESULT iteration=$iter arm=$arm sleep=${sleep_ms}ms verdict=$verdict time10k=${run_seconds}s rate=$((10000 / run_seconds))/s peak=$((peak0 / 1000000))/$((peak1 / 1000000))MB disk $(disk_delta "$iter_dir/disk-before.txt" "$iter_dir/disk-after.txt" "$run_seconds")"
+  if [ "$instrumented" = true ]; then
+    summarize_iteration > "$iter_dir/summary.txt"
+    extra=$(awk 'NR > 1 { if ($6 > t[$2]) t[$2] = $6; if ($7 > q[$2]) q[$2] = $7; if ($10 > z[$2]) z[$2] = $10 }
+      END { printf "memtables=%.0f/%.0fMB immutable=%d/%d writeStopped=%d/%d", t[0], t[1], q[0], q[1], z[0], z[1] }' "$iter_dir/summary.txt")
+    cpu=$(awk 'NR > 3 { n++; us += $13; sy += $14; wa += $16 } END { if (n) printf "us=%.0f sy=%.0f wa=%.0f", us / n, sy / n, wa / n }' "$iter_dir/vmstat.txt")
+    line="$line | peakAt1s=$(( $(test_peak 0 5) / 1000000 ))/$(( $(test_peak 1 5) / 1000000 ))MB $extra | $(flush_stats "$iter_dir/rocksdb-logs") | $(disk_series_summary "$iter_dir/disk-ts.txt") | cpu $cpu | $(gc_summary "$iter_dir/tm-gc.log")"
+  fi
+  echo "$line" | tee -a "$OUT_DIR/results.txt"
 
   mkdir -p "$iter_dir/flink-logs"
   mv "$FLINK_LOG_DIR"/* "$iter_dir/flink-logs/" 2>/dev/null
   rm -rf "$CHECKPOINT_DIR"
 done
 
+disk_speed | tee -a "$OUT_DIR/machine.txt"
 echo "### all iterations"
 cat "$OUT_DIR/results.txt"

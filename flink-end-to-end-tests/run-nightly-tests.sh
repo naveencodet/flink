@@ -182,8 +182,23 @@ function run_group_2 {
 }
 
 function run_group_3 {
-    # DEBUG ONLY (FLINK-41696): run only the RocksDB memory diagnostics
-    run_test "RocksDB memory diagnostics" "$END_TO_END_DIR/test-scripts/test_rocksdb_memory_diag.sh"
+    # DEBUG ONLY (FLINK-41696)
+    # Shards 1-4 run the diagnostics sweep. Shards 5-6 copy the CI environment: they run the start of
+    # group 3 as CI does (both State TTL tests, then the memory test) once per source sleep value, and
+    # only record the memory result so that a breach does not stop the loop.
+    if [ "${E2E_DIAG_SHARD:-1}" -ge 5 ]; then
+      export RECORD_ONLY=true
+      local sleeps=(1 2 3 4 5 1 2 3 4 5)
+      local offset=$(( (E2E_DIAG_SHARD - 1) % ${#sleeps[@]} ))
+      for s in "${sleeps[@]:offset}" "${sleeps[@]:0:offset}"; do
+        export SOURCE_SLEEP_MS=$s
+        run_test "State TTL Heap backend end-to-end test" "$END_TO_END_DIR/test-scripts/test_stream_state_ttl.sh hashmap" "skip_check_exceptions"
+        run_test "State TTL RocksDb backend end-to-end test" "$END_TO_END_DIR/test-scripts/test_stream_state_ttl.sh rocks" "skip_check_exceptions"
+        run_test "RocksDB Memory Management end-to-end test (source sleep $s ms)" "$END_TO_END_DIR/test-scripts/test_rocksdb_state_memory_control.sh"
+      done
+    else
+      run_test "RocksDB memory diagnostics" "$END_TO_END_DIR/test-scripts/test_rocksdb_memory_diag.sh"
+    fi
     return
     ################################################################################
     # Miscellaneous

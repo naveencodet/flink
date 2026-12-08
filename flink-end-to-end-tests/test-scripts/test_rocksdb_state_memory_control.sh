@@ -67,7 +67,7 @@ function buildBaseJobCmd {
     --state_backend rocks \
     --state_backend.checkpoint_directory $CHECKPOINT_DIR_URI \
     --state_backend.rocks.incremental true \
-    --sequence_generator_source.sleep_time 1 \
+    --sequence_generator_source.sleep_time ${SOURCE_SLEEP_MS:-1} \
     --sequence_generator_source.keyspace 1000000 \
     --sequence_generator_source.payload_size 50000 \
     --useValueState true \
@@ -106,14 +106,20 @@ JOB_CMD=`buildBaseJobCmd `
 DATASTREAM_JOB=$($JOB_CMD | grep "Job has been submitted with JobID" | sed 's/.* //g')
 
 wait_job_running $DATASTREAM_JOB
+run_start=$(date +%s)
 wait_oper_metric_num_in_records TumblingWindowOperator.0 10000 'RocksDB test job'
+run_seconds=$(( $(date +%s) - run_start ))
 cancel_job $DATASTREAM_JOB
 
 
 MAX_BLOCK_CACHE_0_USAGE=$(find_max_block_cache_usage 'TumblingWindowOperator.0.window-contents' 'RocksDB test job')
 MAX_BLOCK_CACHE_1_USAGE=$(find_max_block_cache_usage 'TumblingWindowOperator.1.window-contents' 'RocksDB test job')
-memory_under_limit "$MAX_BLOCK_CACHE_0_USAGE" "$EXPECTED_MAX_MEMORY_USAGE"
-memory_under_limit "$MAX_BLOCK_CACHE_1_USAGE" "$EXPECTED_MAX_MEMORY_USAGE"
+# DEBUG ONLY (FLINK-41696): record the result; with RECORD_ONLY=true a breach does not fail the run
+echo "RESULT-ENV sleep=${SOURCE_SLEEP_MS:-1} time10k=${run_seconds}s slot0=${MAX_BLOCK_CACHE_0_USAGE} slot1=${MAX_BLOCK_CACHE_1_USAGE} limit=$EXPECTED_MAX_MEMORY_USAGE"
+if [ "${RECORD_ONLY:-false}" != "true" ]; then
+  memory_under_limit "$MAX_BLOCK_CACHE_0_USAGE" "$EXPECTED_MAX_MEMORY_USAGE"
+  memory_under_limit "$MAX_BLOCK_CACHE_1_USAGE" "$EXPECTED_MAX_MEMORY_USAGE"
+fi
 
 
 
