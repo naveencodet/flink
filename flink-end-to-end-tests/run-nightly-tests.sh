@@ -183,22 +183,25 @@ function run_group_2 {
 
 function run_group_3 {
     # DEBUG ONLY (FLINK-41696)
-    # Shards 1-4 run the diagnostics sweep. Shards 5-6 copy the CI environment: they run the start of
-    # group 3 as CI does (both State TTL tests, then the memory test) once per source sleep value, and
-    # only record the memory result so that a breach does not stop the loop.
-    if [ "${E2E_DIAG_SHARD:-1}" -ge 5 ]; then
-      export RECORD_ONLY=true
-      local sleeps=(1 2 3 4 5 1 2 3 4 5)
-      local offset=$(( (E2E_DIAG_SHARD - 1) % ${#sleeps[@]} ))
-      for s in "${sleeps[@]:offset}" "${sleeps[@]:0:offset}"; do
-        export SOURCE_SLEEP_MS=$s
-        run_test "State TTL Heap backend end-to-end test" "$END_TO_END_DIR/test-scripts/test_stream_state_ttl.sh hashmap" "skip_check_exceptions"
-        run_test "State TTL RocksDb backend end-to-end test" "$END_TO_END_DIR/test-scripts/test_stream_state_ttl.sh rocks" "skip_check_exceptions"
-        run_test "RocksDB Memory Management end-to-end test (source sleep $s ms)" "$END_TO_END_DIR/test-scripts/test_rocksdb_state_memory_control.sh"
-      done
-    else
-      run_test "RocksDB memory diagnostics" "$END_TO_END_DIR/test-scripts/test_rocksdb_memory_diag.sh"
-    fi
+    # Every shard runs the real memory test with the source at 1 ms, adding one setting per run
+    # (MEM_VARIANT), three rounds plus two broken-limit controls. It only records the memory result so
+    # that a breach does not stop the loop. The order rotates per shard; the disk speed test runs last.
+    echo "RUNNER vmSize=$(curl -s -m 2 -H Metadata:true 'http://169.254.169.254/metadata/instance/compute/vmSize?api-version=2021-02-01&format=text' || echo n/a)" \
+      "cpu=$(lscpu | sed -n 's/^Model name: *//p' | tr ' ' _)" \
+      "disks=$(ls /sys/block | grep -E '^(sd|nvme)' | tr '\n' ,)" \
+      "shmMB=$(df -m --output=size /dev/shm | tail -1 | tr -d ' ')" \
+      "memMB=$(free -m | awk '/^Mem:/{print $2}')"
+    export RECORD_ONLY=true
+    export SOURCE_SLEEP_MS=1
+    local variants=(base universal fifo zstd tmpfs broken-universal base universal fifo zstd tmpfs broken-tmpfs base universal fifo zstd tmpfs)
+    local offset=$(( ((E2E_DIAG_SHARD - 1) * 3) % ${#variants[@]} ))
+    for v in "${variants[@]:offset}" "${variants[@]:0:offset}"; do
+      export MEM_VARIANT=$v
+      run_test "RocksDB Memory Management end-to-end test (variant $v)" "$END_TO_END_DIR/test-scripts/test_rocksdb_state_memory_control.sh" "skip_check_exceptions"
+    done
+    local dd_file=$TEST_INFRA_DIR/dd-41696.tmp
+    echo "RUNNER-DD $(dd if=/dev/zero of="$dd_file" bs=1M count=2048 oflag=direct 2>&1 | tail -1)"
+    rm -f "$dd_file"
     return
     ################################################################################
     # Miscellaneous

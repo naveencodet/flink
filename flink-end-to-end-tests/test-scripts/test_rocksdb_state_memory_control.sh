@@ -51,6 +51,27 @@ set_config_key "state.backend.rocksdb.metrics.num-immutable-mem-table" "true"
 set_config_key "state.backend.rocksdb.metrics.block-cache-usage" "true"
 set_config_key "state.backend.rocksdb.metrics.estimate-table-readers-mem" "true"
 set_config_key "metrics.fetcher.update-interval" "1000"
+# DEBUG ONLY (FLINK-41696): MEM_VARIANT adds one setting on top of the test's own, looking for a way
+# to keep the 1 ms source and the 200 MB limit on runners whose disk lags. The broken-* variants
+# raise the WriteBufferManager limit 4x to check that the test still catches a broken limit.
+ROCKSDB_SHM_DIR=/dev/shm/flink-41696-rocksdb
+case "${MEM_VARIANT:-base}" in
+  base) ;;
+  universal) set_config_key "state.backend.rocksdb.compaction.style" "UNIVERSAL" ;;
+  fifo) set_config_key "state.backend.rocksdb.compaction.style" "FIFO" ;;
+  zstd) set_config_key "state.backend.rocksdb.compression.per.level" "ZSTD_COMPRESSION" ;;
+  tmpfs)
+    mkdir -p "$ROCKSDB_SHM_DIR"
+    set_config_key "state.backend.rocksdb.localdir" "$ROCKSDB_SHM_DIR" ;;
+  broken-universal)
+    set_config_key "state.backend.rocksdb.compaction.style" "UNIVERSAL"
+    set_config_key "env.java.opts.taskmanager" "-Dflink.debug.wbm.capacityFactor=4" ;;
+  broken-tmpfs)
+    mkdir -p "$ROCKSDB_SHM_DIR"
+    set_config_key "state.backend.rocksdb.localdir" "$ROCKSDB_SHM_DIR"
+    set_config_key "env.java.opts.taskmanager" "-Dflink.debug.wbm.capacityFactor=4" ;;
+  *) echo "Unknown MEM_VARIANT ${MEM_VARIANT}"; exit 1 ;;
+esac
 setup_flink_slf4j_metric_reporter "numRecordsIn,rocksdb.block-cache-usage"
 start_cluster
 
@@ -105,17 +126,37 @@ JOB_CMD=`buildBaseJobCmd `
 
 DATASTREAM_JOB=$($JOB_CMD | grep "Job has been submitted with JobID" | sed 's/.* //g')
 
-wait_job_running $DATASTREAM_JOB
+# DEBUG ONLY (FLINK-41696): disk counters of whole disks: name, sectors written, ms busy
+function disk_snapshot() {
+  awk '$3 ~ /^(sd[a-z]+|nvme[0-9]+n[0-9]+)$/ {print $3, $10, $13}' /proc/diskstats
+}
+
+# DEBUG ONLY (FLINK-41696): subshells keep a stuck variant from stopping the remaining ones
+status=ok
+( wait_job_running $DATASTREAM_JOB ) || status=not-running
 run_start=$(date +%s)
-wait_oper_metric_num_in_records TumblingWindowOperator.0 10000 'RocksDB test job'
+disk_before=$(disk_snapshot)
+old_samples=$(get_num_metric_samples TumblingWindowOperator.0 'RocksDB test job')
+( wait_oper_metric_num_in_records TumblingWindowOperator.0 10000 'RocksDB test job' "$old_samples" 300 ) || status=timeout
 run_seconds=$(( $(date +%s) - run_start ))
+disk_after=$(disk_snapshot)
+disk=$(join <(echo "$disk_before" | sort) <(echo "$disk_after" | sort) | awk -v s="$run_seconds" \
+  '{mb=($4-$2)*512/1e6; if (mb>=best) {best=mb; util=(s>0)?($5-$3)/(s*10):0; dev=$1}} END{printf "%s:%dMB/util%d%%", dev, best, util}')
+shm_used=$(df -m --output=used /dev/shm | tail -1 | tr -d ' ')
+# Flink moves the RocksDB LOG files into its log directory and deletes them on cancel
+opts=$(grep -h -o -E 'Options\.(compaction_style|compression): *[A-Za-z0-9_]+' "$FLINK_LOG_DIR"/* 2>/dev/null | sed 's/: */=/' | sort -u | tr '\n' ',')
+tm_errors=$(cat "$FLINK_LOG_DIR"/*taskexecutor*.log 2>/dev/null | grep -c ' ERROR ')
 cancel_job $DATASTREAM_JOB
 
 
 MAX_BLOCK_CACHE_0_USAGE=$(find_max_block_cache_usage 'TumblingWindowOperator.0.window-contents' 'RocksDB test job')
 MAX_BLOCK_CACHE_1_USAGE=$(find_max_block_cache_usage 'TumblingWindowOperator.1.window-contents' 'RocksDB test job')
 # DEBUG ONLY (FLINK-41696): record the result; with RECORD_ONLY=true a breach does not fail the run
-echo "RESULT-ENV sleep=${SOURCE_SLEEP_MS:-1} time10k=${run_seconds}s slot0=${MAX_BLOCK_CACHE_0_USAGE} slot1=${MAX_BLOCK_CACHE_1_USAGE} limit=$EXPECTED_MAX_MEMORY_USAGE"
+echo "RESULT-OPT variant=${MEM_VARIANT:-base} status=$status sleep=${SOURCE_SLEEP_MS:-1} time10k=${run_seconds}s slot0=${MAX_BLOCK_CACHE_0_USAGE} slot1=${MAX_BLOCK_CACHE_1_USAGE} disk=$disk shmUsedMB=$shm_used tmErrors=$tm_errors opts=$opts limit=$EXPECTED_MAX_MEMORY_USAGE"
+rm -rf "$ROCKSDB_SHM_DIR"
+if [ "${RECORD_ONLY:-false}" == "true" ]; then
+  exit 0
+fi
 if [ "${RECORD_ONLY:-false}" != "true" ]; then
   memory_under_limit "$MAX_BLOCK_CACHE_0_USAGE" "$EXPECTED_MAX_MEMORY_USAGE"
   memory_under_limit "$MAX_BLOCK_CACHE_1_USAGE" "$EXPECTED_MAX_MEMORY_USAGE"
