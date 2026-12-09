@@ -1,16 +1,16 @@
 # Throwaway diagnostic workflow for FLINK-40789 (fork only, do not upstream).
-# Confirmation run on the setup closest to a Microsoft-hosted agent: the whole Maven run pinned to
-# the two hyperthreads of ONE physical core, JDK 17.0.7, the two rescale timeline ITCases side by
-# side in two fresh JVMs, -Xms256m -Xmx1536m, -Dpekko.rpc.force-invocation-serialization as in CI,
-# INFO logging, no warm-up, no early-start resubmit, no JFR, no CPU hogs.
-# Arms: ci (no change), gc (System.gc() as the last step before each test submits its job), heap512
-# (-Xms512m instead of -Xms256m) and zgc (ZGC instead of G1). CI's RPC serialization kept on in all.
-# The JVM flags come after the base argLine (-XX:+UseG1GC -Xms256m), so they win.
-# 40 runners x 20 iterations per arm.
-name: "Diag GC options: CI vs System.gc() vs 512 MB heap vs ZGC, one physical core"
+# Same CI-like setup as diag-gc-options: the whole Maven run pinned to the two hyperthreads of ONE
+# physical core, JDK 17.0.7, the two rescale timeline ITCases side by side in two fresh JVMs,
+# -Xms256m -Xmx1536m, -Dpekko.rpc.force-invocation-serialization as in CI, INFO logging, no warm-up,
+# no early-start resubmit, no JFR, no CPU hogs.
+# Arms: ci (no change), slotwait (wait until all 4 slots are registered at the ResourceManager
+# before each test submits its job) and gc (System.gc() as the last step before each submit).
+# CI's RPC serialization kept on in all.
+# 10 runners x 20 iterations per arm = 200 iterations per arm.
+name: "Diag slot wait: CI vs slot wait vs System.gc(), one physical core"
 on:
   push:
-    branches: [diag-gc-options]
+    branches: [diag-slot-wait]
 permissions: read-all
 jobs:
   run:
@@ -24,8 +24,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arm: [ci, gc, heap512, zgc]
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]
+        arm: [ci, slotwait, gc]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -86,11 +86,9 @@ jobs:
           arm=${{ matrix.arm }}
           n=20
           override=0
-          slotwait=0
+          slotwait=0; [ "$arm" = slotwait ] && slotwait=1
           gcsubmit=0; [ "$arm" = gc ] && gcsubmit=1
           extra=""
-          [ "$arm" = heap512 ] && extra="-Xms512m"
-          [ "$arm" = zgc ] && extra="-XX:-UseG1GC -XX:+UseZGC"
           # the two hyperthreads of one physical core, like the 2 vCPUs of a Microsoft-hosted agent
           cpus=$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list)
           case "$cpus" in *,*|*-*) ;; *) cpus=0,1 ;; esac
@@ -140,5 +138,5 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: diag-opt-${{ matrix.arm }}-${{ matrix.shard }}
+          name: diag-sw-${{ matrix.arm }}-${{ matrix.shard }}
           path: diag/
