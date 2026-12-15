@@ -292,7 +292,14 @@ public class DefaultStateTransitionManager implements RescaleContext, StateTrans
                 Duration cooldownTimeout) {
             super(clock, context);
 
-            this.scheduleRelativelyTo(this::finalizeCooldown, timeOfLastRescale, cooldownTimeout);
+            // DIAG ONLY, never commit: emulate a late cooldown timer.
+            final String extra = System.getenv("DIAG_COOLDOWN_EXTRA_MS");
+            this.scheduleRelativelyTo(
+                    this::finalizeCooldown,
+                    timeOfLastRescale,
+                    extra == null || cooldownTimeout.isZero()
+                            ? cooldownTimeout
+                            : cooldownTimeout.plusMillis(Long.parseLong(extra)));
         }
 
         @Override
