@@ -1,0 +1,130 @@
+# Throwaway diagnostic workflow for FLINK-40789 (fork only, do not upstream).
+# Verifies the 60s executing cooldown (commit 2 of the PR) in the CI-like setup used before: the
+# whole Maven run pinned to the two hyperthreads of ONE physical core, JDK 17.0.7, both rescale
+# timeline ITCases side by side in two fresh JVMs (-Xmx1536m), RPC serialization forced as in CI.
+# Arms:
+#   c60        the PR with the 60s cooldown, no delay
+#   c60-late   the same, with the executing cooldown timer fired 110 ms late (DIAG_COOLDOWN_EXTRA_MS)
+#   wait-late  the previous commit 2 (wait until RUNNING + 200 ms), timer 110 ms late; the control
+#              that should reproduce the reviewer's late-timer failure
+# 10 runners x 20 iterations per arm.
+name: "Diag cooldown 60s: 60s cooldown vs wait, late cooldown timer, one physical core"
+on:
+  push:
+    branches: [diag-cooldown-60s]
+permissions: read-all
+jobs:
+  run:
+    name: "${{ matrix.arm }} ${{ matrix.shard }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # repo.maven.apache.org answers 429 (and sometimes 404) to some runners, so the wrapper and
+      # the dependencies come from Google's Central mirror
+      MVNW_REPOURL: https://maven-central.storage-download.googleapis.com/maven2
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [c60, c60-late, wait-late]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17.0.7+7
+          cache: maven
+      - name: Use Google's Maven Central mirror
+        run: |
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<EOF
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <url>${MVNW_REPOURL}/</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+      - name: Select the arm's test code
+        run: |
+          mkdir -p diag
+          if [ "${{ matrix.arm }}" = wait-late ]; then git apply .github/diag/wait-arm.patch; fi
+          git diff --stat | tee diag/arm-diff.txt
+          grep -c "waitForCooldownToPass(jobGraph)" flink-runtime/src/test/java/org/apache/flink/runtime/scheduler/adaptive/timeline/*.java | tee -a diag/arm-diff.txt
+          grep -c "restartClusterWithLongCooldown();" flink-runtime/src/test/java/org/apache/flink/runtime/scheduler/adaptive/timeline/RescaleTimelineITCase.java | tee -a diag/arm-diff.txt
+      - name: Runner information
+        run: |
+          { lscpu; echo "== java"; java -version 2>&1; nproc; free -m; } | tee diag/runner-info.txt
+      - name: Build flink-runtime
+        run: |
+          MVN=./mvnw
+          if ! ./mvnw -B -q -v > /dev/null 2>&1; then
+            rm -f .mvn/wrapper/maven-wrapper.jar
+            sleep 10
+            if ! ./mvnw -B -q -v > /dev/null 2>&1; then
+              echo "maven wrapper unusable on this runner, installing Maven 3.9.16 directly"
+              sum=$(sed -n 's/^distributionSha256Sum=//p' .mvn/wrapper/maven-wrapper.properties)
+              curl -fsSL --retry 5 --retry-all-errors -o /tmp/maven.zip "$MVNW_REPOURL/org/apache/maven/apache-maven/3.9.16/apache-maven-3.9.16-bin.zip"
+              echo "$sum  /tmp/maven.zip" | sha256sum -c -
+              unzip -q /tmp/maven.zip -d /tmp
+              MVN=/tmp/apache-maven-3.9.16/bin/mvn
+            fi
+          fi
+          echo "MVN=$MVN" >> "$GITHUB_ENV"
+          $MVN -B install -DskipTests -Dfast -Pskip-webui-build -Djdk17 -Pjava17-target -pl flink-runtime -am -T1C
+          $MVN -B test-compile -Dfast -Djdk17 -Pjava17-target -pl flink-runtime -Dcheckstyle.skip -Drat.skip -Dspotless.check.skip=true
+      - name: Run on one physical core
+        run: |
+          set +e
+          : > diag/results.txt
+          arm=${{ matrix.arm }}
+          n=20
+          extra=""
+          case "$arm" in *-late) extra=110 ;; esac
+          # the two hyperthreads of one physical core, like the 2 vCPUs of a Microsoft-hosted agent
+          cpus=$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list)
+          case "$cpus" in *,*|*-*) ;; *) cpus=0,1 ;; esac
+          echo "arm=$arm extraMs=${extra:-none} cpus=$cpus model=$(lscpu | sed -n 's/^Model name: *//p')" | tee -a diag/results.txt
+          for i in $(seq 1 $n); do
+            rm -rf flink-runtime/target/surefire-reports
+            s=$(date +%s%3N)
+            if [ -n "$extra" ]; then export DIAG_COOLDOWN_EXTRA_MS=$extra; else unset DIAG_COOLDOWN_EXTRA_MS; fi
+            timeout -k 60 1200 taskset -c "$cpus" $MVN -B -pl flink-runtime -Djdk17 -Pjava17-target \
+              -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -Dmaven.test.failure.ignore=true \
+              -Dpekko.rpc.force-invocation-serialization -Dflink.tests.check-segment-multiple-free \
+              -Dcheckstyle.skip -Drat.skip -Dspotless.check.skip=true -Djapicmp.skip \
+              test -Dtest='RescaleTimelineITCase,RescaleTimelineHistoryEnabledITCase' \
+              -Dflink.forkCountUnitTest=2 -Dflink.XmxUnitTest=1536m -Dflink.reuseForks=false > diag/iter-$i.log 2>&1
+            rc=$?
+            echo "iter $i arm=$arm rc=$rc secs=$(( ($(date +%s%3N) - s) / 1000 ))" | tee -a diag/results.txt
+            mkdir -p diag/reports-$i
+            cp flink-runtime/target/surefire-reports/*RescaleTimeline*.txt flink-runtime/target/surefire-reports/TEST-*RescaleTimeline*.xml diag/reports-$i/ 2>/dev/null
+            grep -h "Tests run:" diag/reports-$i/*.txt | tee -a diag/results.txt
+            # failed test, then the first line of its cause
+            grep -h -A1 -E "<<< (FAILURE|ERROR)!" diag/reports-$i/*.txt 2>/dev/null | grep -v -E "^--$|^Tests run:" > diag/failed-tests-$i.txt
+            cat diag/failed-tests-$i.txt | tee -a diag/results.txt
+            # tests slower than 30s (an early start held by the 60s cooldown would show here)
+            python3 -c '
+          import sys, xml.etree.ElementTree as ET
+          for f in sys.argv[1:]:
+              for tc in ET.parse(f).getroot().iter("testcase"):
+                  if float(tc.get("time") or 0) > 30:
+                      print("slow test: %s.%s %ss" % (tc.get("classname"), tc.get("name"), tc.get("time")))
+          ' diag/reports-$i/TEST-*.xml | tee -a diag/results.txt
+            tail -200 diag/iter-$i.log > diag/iter-$i.tail.log; gzip -f diag/iter-$i.log
+          done
+          exit 0
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### ${{ matrix.arm }} ${{ matrix.shard }}: $(lscpu | sed -n 's/^Model name: *//p')"; echo '```'; grep -E "^(arm=|iter |slow test)" diag/results.txt; cat diag/failed-tests-*.txt 2>/dev/null | head -20; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diag-c60-${{ matrix.arm }}-${{ matrix.shard }}
+          path: diag/
