@@ -1,0 +1,140 @@
+# Throwaway diagnostic workflow for FLINK-40789 (fork only, do not upstream).
+# Verifies the early-start fix (scale-up check) WITHOUT System.gc() in the CI-like setup used
+# before: the whole Maven run pinned to the two hyperthreads of ONE physical core, JDK 17.0.7, both
+# rescale timeline ITCases side by side in two fresh JVMs (-Xmx1536m), RPC serialization forced as
+# in CI. The branch is master + the 60s executing cooldown + the scale-up check (no GC commit).
+# Arms:
+#   nogc           the candidate: scale-up check, no System.gc(), natural timing
+#   gc             the candidate plus System.gc() before submit, natural timing (comparison)
+#   nogc-late      the candidate with the second TaskManager's first slot offers held back 75 ms
+#   control-late   System.gc() without the scale-up check (the previous test code), TaskManager
+#                  75 ms late; the control that should reproduce the reviewer's 10 or 11 failures
+# DIAG_EARLY_START_FILE records every job whose early scale-ups the check left out.
+# 15 runners per arm; 20 iterations for natural timing, 2 for the late arms (each early start
+# holds the 60s-cooldown tests for a minute).
+name: "Diag scale-up check without System.gc(): natural and late TaskManager starts, one physical core"
+on:
+  push:
+    branches: [diag-scaleup-nogc]
+permissions: read-all
+jobs:
+  run:
+    name: "${{ matrix.arm }} ${{ matrix.shard }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # repo.maven.apache.org answers 429 (and sometimes 404) to some runners, so the wrapper and
+      # the dependencies come from Google's Central mirror
+      MVNW_REPOURL: https://maven-central.storage-download.googleapis.com/maven2
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [nogc, gc, nogc-late, control-late]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17.0.7+7
+          cache: maven
+      - name: Use Google's Maven Central mirror
+        run: |
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml <<EOF
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <url>${MVNW_REPOURL}/</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+      - name: Select the arm's test code
+        run: |
+          mkdir -p diag
+          case "${{ matrix.arm }}" in
+            control-late) git apply .github/diag/control-arm.patch ;;
+            gc) git apply .github/diag/gc-arm.patch ;;
+          esac
+          git diff --stat | tee diag/arm-diff.txt
+          echo "System.gc() calls: $(grep -c 'System.gc();' flink-runtime/src/test/java/org/apache/flink/runtime/scheduler/adaptive/timeline/RescaleTimelineITCaseBase.java)" | tee -a diag/arm-diff.txt
+          echo "getRescaleHistory(executionGraphInfo) uses: $(cat flink-runtime/src/test/java/org/apache/flink/runtime/scheduler/adaptive/timeline/*.java | grep -c 'getRescaleHistory(executionGraphInfo)')" | tee -a diag/arm-diff.txt
+          echo "60s cooldown restarts: $(grep -c 'restartClusterWithLongCooldown();' flink-runtime/src/test/java/org/apache/flink/runtime/scheduler/adaptive/timeline/RescaleTimelineITCase.java)" | tee -a diag/arm-diff.txt
+      - name: Runner information
+        run: |
+          { lscpu; echo "== java"; java -version 2>&1; nproc; free -m; } | tee diag/runner-info.txt
+      - name: Build flink-runtime
+        run: |
+          MVN=./mvnw
+          if ! ./mvnw -B -q -v > /dev/null 2>&1; then
+            rm -f .mvn/wrapper/maven-wrapper.jar
+            sleep 10
+            if ! ./mvnw -B -q -v > /dev/null 2>&1; then
+              echo "maven wrapper unusable on this runner, installing Maven 3.9.16 directly"
+              sum=$(sed -n 's/^distributionSha256Sum=//p' .mvn/wrapper/maven-wrapper.properties)
+              curl -fsSL --retry 5 --retry-all-errors -o /tmp/maven.zip "$MVNW_REPOURL/org/apache/maven/apache-maven/3.9.16/apache-maven-3.9.16-bin.zip"
+              echo "$sum  /tmp/maven.zip" | sha256sum -c -
+              unzip -q /tmp/maven.zip -d /tmp
+              MVN=/tmp/apache-maven-3.9.16/bin/mvn
+            fi
+          fi
+          echo "MVN=$MVN" >> "$GITHUB_ENV"
+          $MVN -B install -DskipTests -Dfast -Pskip-webui-build -Djdk17 -Pjava17-target -pl flink-runtime -am -T1C
+          $MVN -B test-compile -Dfast -Djdk17 -Pjava17-target -pl flink-runtime -Dcheckstyle.skip -Drat.skip -Dspotless.check.skip=true
+      - name: Run on one physical core
+        run: |
+          set +e
+          : > diag/results.txt
+          arm=${{ matrix.arm }}
+          n=20
+          delay=""
+          case "$arm" in *-late) delay=75; n=2 ;; esac
+          # the two hyperthreads of one physical core, like the 2 vCPUs of a Microsoft-hosted agent
+          cpus=$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list)
+          case "$cpus" in *,*|*-*) ;; *) cpus=0,1 ;; esac
+          echo "arm=$arm tmDelayMs=${delay:-none} cpus=$cpus model=$(lscpu | sed -n 's/^Model name: *//p')" | tee -a diag/results.txt
+          for i in $(seq 1 $n); do
+            rm -rf flink-runtime/target/surefire-reports
+            s=$(date +%s%3N)
+            if [ -n "$delay" ]; then export DIAG_TM_DELAY_MS=$delay; else unset DIAG_TM_DELAY_MS; fi
+            export DIAG_TM_MARK_FILE=$PWD/diag/tm-$i.txt DIAG_EARLY_START_FILE=$PWD/diag/early-$i.txt
+            : > "$DIAG_TM_MARK_FILE"; : > "$DIAG_EARLY_START_FILE"
+            timeout -k 60 1200 taskset -c "$cpus" $MVN -B -pl flink-runtime -Djdk17 -Pjava17-target \
+              -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -Dmaven.test.failure.ignore=true \
+              -Dpekko.rpc.force-invocation-serialization -Dflink.tests.check-segment-multiple-free \
+              -Dcheckstyle.skip -Drat.skip -Dspotless.check.skip=true -Djapicmp.skip \
+              test -Dtest='RescaleTimelineITCase,RescaleTimelineHistoryEnabledITCase' \
+              -Dflink.forkCountUnitTest=2 -Dflink.XmxUnitTest=1536m -Dflink.reuseForks=false > diag/iter-$i.log 2>&1
+            rc=$?
+            echo "iter $i arm=$arm rc=$rc secs=$(( ($(date +%s%3N) - s) / 1000 )) delayedOffers=$(wc -l < diag/tm-$i.txt) earlyStartJobs=$(cut -d' ' -f1 diag/early-$i.txt | sort -u | wc -l)" | tee -a diag/results.txt
+            mkdir -p diag/reports-$i
+            cp flink-runtime/target/surefire-reports/*RescaleTimeline*.txt flink-runtime/target/surefire-reports/TEST-*RescaleTimeline*.xml diag/reports-$i/ 2>/dev/null
+            grep -h "Tests run:" diag/reports-$i/*.txt | tee -a diag/results.txt
+            # failed test, then the first line of its cause
+            grep -h -A1 -E "<<< (FAILURE|ERROR)!" diag/reports-$i/*.txt 2>/dev/null | grep -v -E "^--$|^Tests run:" > diag/failed-tests-$i.txt
+            cat diag/failed-tests-$i.txt | tee -a diag/results.txt
+            # tests slower than 30s (an early start in a 60s-cooldown test shows here)
+            python3 -c '
+          import sys, xml.etree.ElementTree as ET
+          for f in sys.argv[1:]:
+              for tc in ET.parse(f).getroot().iter("testcase"):
+                  if float(tc.get("time") or 0) > 30:
+                      print("slow test: %s.%s %ss" % (tc.get("classname"), tc.get("name"), tc.get("time")))
+          ' diag/reports-$i/TEST-*.xml | tee -a diag/results.txt
+            tail -200 diag/iter-$i.log > diag/iter-$i.tail.log; gzip -f diag/iter-$i.log
+          done
+          exit 0
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### ${{ matrix.arm }} ${{ matrix.shard }}: $(lscpu | sed -n 's/^Model name: *//p')"; echo '```'; grep -E "^(arm=|iter |slow test)" diag/results.txt; cat diag/failed-tests-*.txt 2>/dev/null | head -20; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diag-nogc-${{ matrix.arm }}-${{ matrix.shard }}
+          path: diag/

@@ -1,0 +1,234 @@
+diff --git a/flink-runtime/src/test/java/org/apache/flink/runtime/scheduler/adaptive/timeline/RescaleTimelineHistoryEnabledITCase.java b/flink-runtime/src/test/java/org/apache/flink/runtime/scheduler/adaptive/timeline/RescaleTimelineHistoryEnabledITCase.java
+index e8814b3f8e5..09c4be9ada6 100644
+--- a/flink-runtime/src/test/java/org/apache/flink/runtime/scheduler/adaptive/timeline/RescaleTimelineHistoryEnabledITCase.java
++++ b/flink-runtime/src/test/java/org/apache/flink/runtime/scheduler/adaptive/timeline/RescaleTimelineHistoryEnabledITCase.java
+@@ -215,7 +215,8 @@ class RescaleTimelineHistoryEnabledITCase extends RescaleTimelineITCaseBase {
+         final ExecutionGraphInfo executionGraphInfo =
+                 miniCluster.getExecutionGraphInfo(jobGraph.getJobID()).join();
+         assertThat(executionGraphInfo.getRescalesStatsSnapshot()).isNotNull();
+-        List<Rescale> rescaleHistory = getRescaleHistory(executionGraphInfo);
++        List<Rescale> rescaleHistory =
++                executionGraphInfo.getRescalesStatsSnapshot().getRescaleHistory();
+         assertThat(rescaleHistory).hasSize(3);
+         Rescale rescale = rescaleHistory.get(1);
+         assertTerminalRelatedFields(rescale, TerminatedReason.RESOURCE_REQUIREMENTS_UPDATED);
+@@ -273,6 +274,6 @@ class RescaleTimelineHistoryEnabledITCase extends RescaleTimelineITCaseBase {
+             throws InterruptedException, ExecutionException {
+         ExecutionGraphInfo executionGraphInfo =
+                 miniCluster.getExecutionGraphInfo(jobGraph.getJobID()).get();
+-        return getRescaleHistory(executionGraphInfo);
++        return executionGraphInfo.getRescalesStatsSnapshot().getRescaleHistory();
+     }
+ }
+diff --git a/flink-runtime/src/test/java/org/apache/flink/runtime/scheduler/adaptive/timeline/RescaleTimelineITCase.java b/flink-runtime/src/test/java/org/apache/flink/runtime/scheduler/adaptive/timeline/RescaleTimelineITCase.java
+index ba63bf764a7..7a02b0d4ac5 100644
+--- a/flink-runtime/src/test/java/org/apache/flink/runtime/scheduler/adaptive/timeline/RescaleTimelineITCase.java
++++ b/flink-runtime/src/test/java/org/apache/flink/runtime/scheduler/adaptive/timeline/RescaleTimelineITCase.java
+@@ -93,7 +93,8 @@ class RescaleTimelineITCase extends RescaleTimelineITCaseBase {
+                 executionGraphInfo,
+                 () -> {
+                     assertThat(executionGraphInfo.getRescalesStatsSnapshot()).isNotNull();
+-                    List<Rescale> rescaleHistory = getRescaleHistory(executionGraphInfo);
++                    List<Rescale> rescaleHistory =
++                            executionGraphInfo.getRescalesStatsSnapshot().getRescaleHistory();
+                     assertThat(rescaleHistory).hasSize(1);
+                     Rescale rescale = rescaleHistory.get(0);
+                     assertTriggerCause(rescale, TriggerCause.INITIAL_SCHEDULE);
+@@ -132,7 +133,8 @@ class RescaleTimelineITCase extends RescaleTimelineITCaseBase {
+                 executionGraphInfo,
+                 () -> {
+                     assertThat(executionGraphInfo.getRescalesStatsSnapshot()).isNotNull();
+-                    List<Rescale> rescaleHistory = getRescaleHistory(executionGraphInfo);
++                    List<Rescale> rescaleHistory =
++                            executionGraphInfo.getRescalesStatsSnapshot().getRescaleHistory();
+                     assertThat(rescaleHistory).hasSize(2);
+                     Rescale rescale = rescaleHistory.get(0);
+                     assertTriggerCause(rescale, TriggerCause.UPDATE_REQUIREMENT);
+@@ -165,7 +167,8 @@ class RescaleTimelineITCase extends RescaleTimelineITCaseBase {
+                 executionGraphInfo,
+                 () -> {
+                     assertThat(executionGraphInfo.getRescalesStatsSnapshot()).isNotNull();
+-                    List<Rescale> rescaleHistory = getRescaleHistory(executionGraphInfo);
++                    List<Rescale> rescaleHistory =
++                            executionGraphInfo.getRescalesStatsSnapshot().getRescaleHistory();
+                     assertThat(rescaleHistory).hasSize(2);
+                     Rescale rescale = rescaleHistory.get(0);
+                     assertTriggerCause(rescale, TriggerCause.NEW_RESOURCE_AVAILABLE);
+@@ -194,7 +197,8 @@ class RescaleTimelineITCase extends RescaleTimelineITCaseBase {
+                 executionGraphInfo,
+                 () -> {
+                     assertThat(executionGraphInfo.getRescalesStatsSnapshot()).isNotNull();
+-                    List<Rescale> rescaleHistory = getRescaleHistory(executionGraphInfo);
++                    List<Rescale> rescaleHistory =
++                            executionGraphInfo.getRescalesStatsSnapshot().getRescaleHistory();
+                     assertThat(rescaleHistory).hasSize(2);
+                     Rescale rescale = rescaleHistory.get(0);
+                     assertTriggerCause(rescale, TriggerCause.RECOVERABLE_FAILOVER);
+@@ -239,7 +243,11 @@ class RescaleTimelineITCase extends RescaleTimelineITCaseBase {
+                 executionGraphInfo,
+                 () -> {
+                     assertThat(executionGraphInfo.getRescalesStatsSnapshot()).isNotNull();
+-                    Rescale rescale = getRescaleHistory(executionGraphInfo).get(0);
++                    Rescale rescale =
++                            executionGraphInfo
++                                    .getRescalesStatsSnapshot()
++                                    .getRescaleHistory()
++                                    .get(0);
+                     assertThat(rescale).isNotNull();
+                     Map<SlotSharingGroupId, SlotSharingGroupRescale> slots = rescale.getSlots();
+                     assertThat(slots.values())
+@@ -287,7 +295,11 @@ class RescaleTimelineITCase extends RescaleTimelineITCaseBase {
+                 executionGraphInfo,
+                 () -> {
+                     assertThat(executionGraphInfo.getRescalesStatsSnapshot()).isNotNull();
+-                    Rescale rescale = getRescaleHistory(executionGraphInfo).get(0);
++                    Rescale rescale =
++                            executionGraphInfo
++                                    .getRescalesStatsSnapshot()
++                                    .getRescaleHistory()
++                                    .get(0);
+                     assertThat(rescale).isNotNull();
+                     Map<SlotSharingGroupId, SlotSharingGroupRescale> slots = rescale.getSlots();
+                     assertThat(slots.values())
+@@ -346,7 +358,8 @@ class RescaleTimelineITCase extends RescaleTimelineITCaseBase {
+                 executionGraphInfo,
+                 () -> {
+                     assertThat(executionGraphInfo.getRescalesStatsSnapshot()).isNotNull();
+-                    List<Rescale> rescaleHistory = getRescaleHistory(executionGraphInfo);
++                    List<Rescale> rescaleHistory =
++                            executionGraphInfo.getRescalesStatsSnapshot().getRescaleHistory();
+                     assertThat(rescaleHistory).hasSize(2);
+                     assertThat(rescaleHistory.get(0).getTriggerCause())
+                             .isEqualTo(TriggerCause.RECOVERABLE_FAILOVER);
+@@ -372,7 +385,8 @@ class RescaleTimelineITCase extends RescaleTimelineITCaseBase {
+                 executionGraphInfo,
+                 () -> {
+                     assertThat(executionGraphInfo.getRescalesStatsSnapshot()).isNotNull();
+-                    List<Rescale> rescaleHistory = getRescaleHistory(executionGraphInfo);
++                    List<Rescale> rescaleHistory =
++                            executionGraphInfo.getRescalesStatsSnapshot().getRescaleHistory();
+                     assertThat(rescaleHistory).hasSize(2);
+                     Rescale rescale = rescaleHistory.get(0);
+                     assertThat(rescale.getTerminatedReason()).isNull();
+diff --git a/flink-runtime/src/test/java/org/apache/flink/runtime/scheduler/adaptive/timeline/RescaleTimelineITCaseBase.java b/flink-runtime/src/test/java/org/apache/flink/runtime/scheduler/adaptive/timeline/RescaleTimelineITCaseBase.java
+index 1834030c0b0..c27d9327e8d 100644
+--- a/flink-runtime/src/test/java/org/apache/flink/runtime/scheduler/adaptive/timeline/RescaleTimelineITCaseBase.java
++++ b/flink-runtime/src/test/java/org/apache/flink/runtime/scheduler/adaptive/timeline/RescaleTimelineITCaseBase.java
+@@ -30,8 +30,6 @@ import org.apache.flink.runtime.jobgraph.JobVertex;
+ import org.apache.flink.runtime.jobgraph.JobVertexID;
+ import org.apache.flink.runtime.jobmanager.scheduler.SlotSharingGroup;
+ import org.apache.flink.runtime.minicluster.MiniCluster;
+-import org.apache.flink.runtime.rest.messages.job.rescales.JobRescaleDetails.VertexParallelismRescaleInfo;
+-import org.apache.flink.runtime.scheduler.ExecutionGraphInfo;
+ import org.apache.flink.runtime.testtasks.OnceBlockingNoOpInvokable;
+ import org.apache.flink.runtime.testutils.CommonTestUtils;
+ import org.apache.flink.runtime.testutils.MiniClusterResource;
+@@ -41,8 +39,6 @@ import org.apache.flink.streaming.util.RestartStrategyUtils;
+ import org.junit.jupiter.api.AfterEach;
+ 
+ import java.time.Duration;
+-import java.util.ArrayList;
+-import java.util.List;
+ import java.util.concurrent.ExecutionException;
+ 
+ import static org.assertj.core.api.Assertions.assertThat;
+@@ -90,6 +86,12 @@ abstract class RescaleTimelineITCaseBase {
+                                 .setNumberTaskManagers(NUMBER_TASK_MANAGERS)
+                                 .build());
+         miniClusterResource.before();
++        // A young GC stops every thread of this JVM, including both TaskManagers, and on a busy
++        // CI machine it can last most of the 50ms submission stabilization timeout. The second
++        // TaskManager then offers its slots too late, the job starts with fewer slots and an
++        // extra rescale breaks the expected history. Collecting garbage here, before the test
++        // submits its job, keeps young GCs out of that window.
++        System.gc();
+     }
+ 
+     @AfterEach
+@@ -113,8 +115,6 @@ abstract class RescaleTimelineITCaseBase {
+ 
+     protected void waitForVertexParallelismReachedAndJobRunning(
+             JobGraph jobGraph, JobVertexID jobVertexId, int targetParallelism) throws Exception {
+-        // Both are checked on one snapshot. Before the job runs, the archived graph already shows
+-        // the target parallelism, so separate waits could pass while the job runs with fewer slots.
+         CommonTestUtils.waitUntilCondition(
+                 () -> {
+                     final ArchivedExecutionGraph archivedExecutionGraph =
+@@ -124,68 +124,16 @@ abstract class RescaleTimelineITCaseBase {
+                                     .get();
+                     final AccessExecutionJobVertex executionJobVertex =
+                             archivedExecutionGraph.getAllVertices().get(jobVertexId);
+-                    return executionJobVertex != null
+-                            && executionJobVertex.getParallelism() == targetParallelism
+-                            && archivedExecutionGraph.getState() == JobStatus.RUNNING;
++                    if (executionJobVertex == null) {
++                        // parallelism was not yet determined
++                        return false;
++                    }
++                    return executionJobVertex.getParallelism() == targetParallelism;
+                 });
+-    }
+-
+-    /**
+-     * Returns the rescale history of the job, newest first, without the scale-ups that follow an
+-     * early start.
+-     *
+-     * <p>The tests expect the job to start with the slots of both TaskManagers. If the second
+-     * TaskManager offers its slots after the submission resource stabilization timeout, the job
+-     * starts with fewer slots and scales up to {@link #PARALLELISM} once they arrive. Those {@link
+-     * TriggerCause#NEW_RESOURCE_AVAILABLE} rescales are not part of any tested scenario, so they
+-     * are left out and the initial schedule stands for the start.
+-     */
+-    protected static List<Rescale> getRescaleHistory(ExecutionGraphInfo executionGraphInfo) {
+-        final List<Rescale> history =
+-                new ArrayList<>(executionGraphInfo.getRescalesStatsSnapshot().getRescaleHistory());
+-        int index = history.size() - 1;
+-        if (index < 0 || history.get(index).getTriggerCause() != TriggerCause.INITIAL_SCHEDULE) {
+-            return history;
+-        }
+-        int parallelism = postRescaleParallelism(history.get(index--));
+-        while (parallelism < PARALLELISM && index >= 0 && isEarlyScaleUp(history.get(index))) {
+-            parallelism = postRescaleParallelism(history.remove(index--));
+-        }
+-        diagMarkEarlyStart(executionGraphInfo, history);
+-        return history;
+-    }
+-
+-    // DIAG ONLY, never commit: records each job whose early scale-ups were left out.
+-    private static void diagMarkEarlyStart(
+-            ExecutionGraphInfo executionGraphInfo, List<Rescale> history) {
+-        final String file = System.getenv("DIAG_EARLY_START_FILE");
+-        final int removed =
+-                executionGraphInfo.getRescalesStatsSnapshot().getRescaleHistory().size()
+-                        - history.size();
+-        if (file == null || removed == 0) {
+-            return;
+-        }
+-        try {
+-            java.nio.file.Files.write(
+-                    java.nio.file.Paths.get(file),
+-                    (executionGraphInfo.getJobId() + " removed=" + removed + "\n").getBytes(),
+-                    java.nio.file.StandardOpenOption.CREATE,
+-                    java.nio.file.StandardOpenOption.APPEND);
+-        } catch (java.io.IOException ignored) {
+-        }
+-    }
+-
+-    private static boolean isEarlyScaleUp(Rescale rescale) {
+-        return rescale.getTriggerCause() == TriggerCause.NEW_RESOURCE_AVAILABLE
+-                && rescale.getTerminatedReason() == TerminatedReason.SUCCEEDED
+-                && postRescaleParallelism(rescale) <= PARALLELISM;
+-    }
+-
+-    private static int postRescaleParallelism(Rescale rescale) {
+-        final VertexParallelismRescaleInfo vertex = rescale.getVertices().get(JOB_VERTEX_ID);
+-        return vertex == null || vertex.getPostRescaleParallelism() == null
+-                ? 0
+-                : vertex.getPostRescaleParallelism();
++        CommonTestUtils.waitUntilCondition(
++                () ->
++                        miniClusterResource.getMiniCluster().getJobStatus(jobGraph.getJobID()).get()
++                                == JobStatus.RUNNING);
+     }
+ 
+     protected void updateJobResourceRequirements(
