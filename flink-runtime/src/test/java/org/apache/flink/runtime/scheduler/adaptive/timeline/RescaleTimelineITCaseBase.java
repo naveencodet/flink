@@ -30,6 +30,8 @@ import org.apache.flink.runtime.jobgraph.JobVertex;
 import org.apache.flink.runtime.jobgraph.JobVertexID;
 import org.apache.flink.runtime.jobmanager.scheduler.SlotSharingGroup;
 import org.apache.flink.runtime.minicluster.MiniCluster;
+import org.apache.flink.runtime.rest.messages.job.rescales.JobRescaleDetails.VertexParallelismRescaleInfo;
+import org.apache.flink.runtime.scheduler.ExecutionGraphInfo;
 import org.apache.flink.runtime.testtasks.OnceBlockingNoOpInvokable;
 import org.apache.flink.runtime.testutils.CommonTestUtils;
 import org.apache.flink.runtime.testutils.MiniClusterResource;
@@ -39,6 +41,8 @@ import org.apache.flink.streaming.util.RestartStrategyUtils;
 import org.junit.jupiter.api.AfterEach;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutionException;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -109,6 +113,8 @@ abstract class RescaleTimelineITCaseBase {
 
     protected void waitForVertexParallelismReachedAndJobRunning(
             JobGraph jobGraph, JobVertexID jobVertexId, int targetParallelism) throws Exception {
+        // Both are checked on one snapshot. Before the job runs, the archived graph already shows
+        // the target parallelism, so separate waits could pass while the job runs with fewer slots.
         CommonTestUtils.waitUntilCondition(
                 () -> {
                     final ArchivedExecutionGraph archivedExecutionGraph =
@@ -118,16 +124,47 @@ abstract class RescaleTimelineITCaseBase {
                                     .get();
                     final AccessExecutionJobVertex executionJobVertex =
                             archivedExecutionGraph.getAllVertices().get(jobVertexId);
-                    if (executionJobVertex == null) {
-                        // parallelism was not yet determined
-                        return false;
-                    }
-                    return executionJobVertex.getParallelism() == targetParallelism;
+                    return executionJobVertex != null
+                            && executionJobVertex.getParallelism() == targetParallelism
+                            && archivedExecutionGraph.getState() == JobStatus.RUNNING;
                 });
-        CommonTestUtils.waitUntilCondition(
-                () ->
-                        miniClusterResource.getMiniCluster().getJobStatus(jobGraph.getJobID()).get()
-                                == JobStatus.RUNNING);
+    }
+
+    /**
+     * Returns the rescale history of the job, newest first, without the scale-ups that follow an
+     * early start.
+     *
+     * <p>The tests expect the job to start with the slots of both TaskManagers. If the second
+     * TaskManager offers its slots after the submission resource stabilization timeout, the job
+     * starts with fewer slots and scales up to {@link #PARALLELISM} once they arrive. Those {@link
+     * TriggerCause#NEW_RESOURCE_AVAILABLE} rescales are not part of any tested scenario, so they
+     * are left out and the initial schedule stands for the start.
+     */
+    protected static List<Rescale> getRescaleHistory(ExecutionGraphInfo executionGraphInfo) {
+        final List<Rescale> history =
+                new ArrayList<>(executionGraphInfo.getRescalesStatsSnapshot().getRescaleHistory());
+        int index = history.size() - 1;
+        if (index < 0 || history.get(index).getTriggerCause() != TriggerCause.INITIAL_SCHEDULE) {
+            return history;
+        }
+        int parallelism = postRescaleParallelism(history.get(index--));
+        while (parallelism < PARALLELISM && index >= 0 && isEarlyScaleUp(history.get(index))) {
+            parallelism = postRescaleParallelism(history.remove(index--));
+        }
+        return history;
+    }
+
+    private static boolean isEarlyScaleUp(Rescale rescale) {
+        return rescale.getTriggerCause() == TriggerCause.NEW_RESOURCE_AVAILABLE
+                && rescale.getTerminatedReason() == TerminatedReason.SUCCEEDED
+                && postRescaleParallelism(rescale) <= PARALLELISM;
+    }
+
+    private static int postRescaleParallelism(Rescale rescale) {
+        final VertexParallelismRescaleInfo vertex = rescale.getVertices().get(JOB_VERTEX_ID);
+        return vertex == null || vertex.getPostRescaleParallelism() == null
+                ? 0
+                : vertex.getPostRescaleParallelism();
     }
 
     protected void updateJobResourceRequirements(
