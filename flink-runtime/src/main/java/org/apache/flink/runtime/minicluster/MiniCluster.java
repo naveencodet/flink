@@ -800,10 +800,15 @@ public class MiniCluster implements AutoCloseableAsync {
         synchronized (lock) {
             final Configuration configuration = miniClusterConfiguration.getConfiguration();
 
+            // DIAG ONLY, never commit: hold back the first slot offers of the second TaskManager.
+            final ResourceID diagResourceId = new ResourceID(UUID.randomUUID().toString());
+            if (taskManagers.size() == 1 && System.getenv("DIAG_TM_DELAY_MS") != null) {
+                TaskExecutor.DIAG_DELAYED_TMS.add(diagResourceId.getResourceIdString());
+            }
             final TaskExecutor taskExecutor =
                     TaskManagerRunner.startTaskManager(
                             configuration,
-                            new ResourceID(UUID.randomUUID().toString()),
+                            diagResourceId,
                             taskManagerRpcServiceFactory.createRpcService(),
                             haServices,
                             heartbeatServices,

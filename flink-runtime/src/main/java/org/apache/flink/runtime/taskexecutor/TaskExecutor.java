@@ -1725,10 +1725,46 @@ public class TaskExecutor extends RpcEndpoint implements TaskExecutorGateway {
         jobTable.getConnection(jobId).ifPresent(this::internalOfferSlotsToJobManager);
     }
 
+    // DIAG ONLY, never commit: TaskManagers whose first slot offers are held back.
+    public static final Set<String> DIAG_DELAYED_TMS =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private long diagFirstOfferMs = -1;
+
+    private void diagDelayFirstOffers() {
+        final String delay = System.getenv("DIAG_TM_DELAY_MS");
+        if (delay == null || !DIAG_DELAYED_TMS.contains(getResourceID().getResourceIdString())) {
+            return;
+        }
+        final long now = System.currentTimeMillis();
+        if (diagFirstOfferMs < 0) {
+            diagFirstOfferMs = now;
+        }
+        final long until = diagFirstOfferMs + Long.parseLong(delay);
+        if (now < until) {
+            try {
+                Thread.sleep(until - now);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            final String mark = System.getenv("DIAG_TM_MARK_FILE");
+            if (mark != null) {
+                try {
+                    java.nio.file.Files.write(
+                            java.nio.file.Paths.get(mark),
+                            ("delayed offer by " + (until - now) + " ms\n").getBytes(),
+                            java.nio.file.StandardOpenOption.CREATE,
+                            java.nio.file.StandardOpenOption.APPEND);
+                } catch (java.io.IOException ignored) {
+                }
+            }
+        }
+    }
+
     private void internalOfferSlotsToJobManager(JobTable.Connection jobManagerConnection) {
         final JobID jobId = jobManagerConnection.getJobId();
 
         if (taskSlotTable.hasAllocatedSlots(jobId)) {
+            diagDelayFirstOffers();
             log.info("Offer reserved slots to the leader of job {}.", jobId);
 
             final JobMasterGateway jobMasterGateway = jobManagerConnection.getJobManagerGateway();

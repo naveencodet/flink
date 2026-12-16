@@ -151,7 +151,28 @@ abstract class RescaleTimelineITCaseBase {
         while (parallelism < PARALLELISM && index >= 0 && isEarlyScaleUp(history.get(index))) {
             parallelism = postRescaleParallelism(history.remove(index--));
         }
+        diagMarkEarlyStart(executionGraphInfo, history);
         return history;
+    }
+
+    // DIAG ONLY, never commit: records each job whose early scale-ups were left out.
+    private static void diagMarkEarlyStart(
+            ExecutionGraphInfo executionGraphInfo, List<Rescale> history) {
+        final String file = System.getenv("DIAG_EARLY_START_FILE");
+        final int removed =
+                executionGraphInfo.getRescalesStatsSnapshot().getRescaleHistory().size()
+                        - history.size();
+        if (file == null || removed == 0) {
+            return;
+        }
+        try {
+            java.nio.file.Files.write(
+                    java.nio.file.Paths.get(file),
+                    (executionGraphInfo.getJobId() + " removed=" + removed + "\n").getBytes(),
+                    java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.APPEND);
+        } catch (java.io.IOException ignored) {
+        }
     }
 
     private static boolean isEarlyScaleUp(Rescale rescale) {
